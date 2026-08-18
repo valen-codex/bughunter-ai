@@ -48,7 +48,9 @@ def test_litellm_provider_requests_json_and_parses_new_protocol(monkeypatch) -> 
     assert "target_metadata" in calls[0]["messages"][0]["content"]
     assert "subfinder" in calls[0]["messages"][0]["content"]
     assert "recursive" in calls[0]["messages"][0]["content"]
-    assert "Use target_metadata for HTTP metadata" in calls[0]["messages"][0]["content"]
+    assert "Use target_metadata for one HTTP metadata observation" in calls[0]["messages"][0]["content"]
+    for tool_name in ("httpx", "dnsx", "dig", "katana", "gau"):
+        assert tool_name in calls[0]["messages"][0]["content"]
 
 
 def test_litellm_provider_converts_observe_payload(monkeypatch) -> None:

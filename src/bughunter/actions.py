@@ -43,6 +43,10 @@ class ActionName(str, Enum):
     FINISH = "finish"
 
 
+_DOMAIN_TOOLS = frozenset({"subfinder", "dnsx", "dig", "gau"})
+_URL_TOOLS = frozenset({"target_metadata", "httpx", "katana"})
+
+
 @dataclass(frozen=True)
 class ObserveTargetArgs:
     target: str
@@ -179,10 +183,45 @@ def parse_action(data: Any, registered_tools: Collection[str]) -> LLMAction:
             for option_name in ("recursive", "all_sources"):
                 if option_name in options and not isinstance(options[option_name], bool):
                     raise ActionValidationError(f"observe_target.args.options.{option_name} must be boolean")
-            validate_domain_syntax(target)
+        elif tool == "httpx":
+            _strict_keys(options, {"status_code", "title", "tech_detect", "follow_redirects"})
+            for option_name in ("status_code", "title", "tech_detect", "follow_redirects"):
+                if option_name in options and not isinstance(options[option_name], bool):
+                    raise ActionValidationError(f"observe_target.args.options.{option_name} must be boolean")
+        elif tool == "dnsx":
+            _strict_keys(options, {"record_types"})
+            if "record_types" in options:
+                record_types = options["record_types"]
+                if not isinstance(record_types, list) or not record_types:
+                    raise ActionValidationError("observe_target.args.options.record_types must be a non-empty array")
+                if any(not isinstance(record_type, str) for record_type in record_types):
+                    raise ActionValidationError("observe_target.args.options.record_types must contain strings")
+                if any(record_type not in {"A", "AAAA", "CNAME", "MX", "TXT"} for record_type in record_types):
+                    raise ActionValidationError("observe_target.args.options.record_types contains an unsupported type")
+        elif tool == "dig":
+            _strict_keys(options, {"record_type"})
+            record_type = options.get("record_type", "A")
+            if not isinstance(record_type, str):
+                raise ActionValidationError("observe_target.args.options.record_type must be a string")
+            if record_type not in {"A", "AAAA", "CNAME", "MX", "NS", "TXT"}:
+                raise ActionValidationError("observe_target.args.options.record_type is unsupported")
+        elif tool == "katana":
+            _strict_keys(options, {"depth", "js_crawl"})
+            depth = options.get("depth", 1)
+            if isinstance(depth, bool) or not isinstance(depth, int) or not 1 <= depth <= 3:
+                raise ActionValidationError("observe_target.args.options.depth must be an integer from 1 to 3")
+            if "js_crawl" in options and not isinstance(options["js_crawl"], bool):
+                raise ActionValidationError("observe_target.args.options.js_crawl must be boolean")
+        elif tool == "gau":
+            _strict_keys(options, {"subs"})
+            if "subs" in options and not isinstance(options["subs"], bool):
+                raise ActionValidationError("observe_target.args.options.subs must be boolean")
         else:
             if options:
                 raise ActionValidationError(f"tool does not accept options: {tool}")
+        if tool in _DOMAIN_TOOLS:
+            validate_domain_syntax(target)
+        elif tool in _URL_TOOLS or tool not in _DOMAIN_TOOLS:
             validate_target_syntax(target)
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
             raise ActionValidationError("observe_target.args.timeout_seconds must be numeric")

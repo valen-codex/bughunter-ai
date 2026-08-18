@@ -27,6 +27,22 @@ bughunter test https://example.com
 
 The scope policy controls allowed tools, action count, and timeouts. Audit and evidence events are written to `.bughunter/audit.jsonl` by default. Override paths with `--audit-file` or environment configuration.
 
+## Tool catalog
+
+Every tool requires explicit authorization and is checked by the scope policy before execution.
+
+| Tool | Category | Risk | Purpose |
+| --- | --- | --- | --- |
+| `target_metadata` | observation | low | Bounded HTTP metadata request |
+| `subfinder` | reconnaissance | low | Authorized root-domain subdomain discovery |
+| `httpx` | reconnaissance | low | Basic metadata probing for one authorized HTTP origin |
+| `dnsx` | reconnaissance | low | Allowlisted DNS record resolution |
+| `dig` | reconnaissance | low | One allowlisted DNS record query |
+| `katana` | reconnaissance | low | Bounded same-origin URL discovery |
+| `gau` | reconnaissance | low | Passive historical URL retrieval for an authorized domain |
+
+The registry is authoritative: the LLM can select only registered tools and cannot provide executables, shell commands, arbitrary flags, headers, proxies, output paths, or other command fragments. Reconnaissance results are evidence only and do not automatically trigger attacks or authorize newly discovered targets.
+
 Transient LiteLLM failures are retried at the provider boundary, with five total attempts by default and bounded exponential backoff. Configure `BUGHUNTER_LLM_MAX_ATTEMPTS`, `BUGHUNTER_LLM_RETRY_INITIAL_DELAY`, `BUGHUNTER_LLM_RETRY_MAX_DELAY`, and `BUGHUNTER_LLM_RETRY_JITTER` when needed.
 
 Use `--dry-run` to validate the planned actions and produce audit events without making the HTTP request:
@@ -40,7 +56,7 @@ bughunter test https://example.com --dry-run
 - Authorization and target scope are enforced by Python before and after every LLM proposal.
 - The LLM returns one typed JSON action; it cannot authorize itself or select unregistered capabilities.
 - Tools are registered Python callables with fixed names, typed input/output schemas, risk metadata, and bounded timeouts. There is no arbitrary shell execution.
-- The registry contains the read-only HTTP metadata action and an explicitly scoped subfinder enumeration action; discovered domains are evidence only and are not automatically attacked or passed to other tools.
+- The registry contains only bounded read-only observation and reconnaissance tools; discovered domains and URLs are evidence only and are not automatically attacked or passed to other tools.
 - Rate, concurrency, action-count, and timeout limits are enforced locally.
 
 ## Development

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from dataclasses import replace
 from typing import Any
 
 from .actions import Finish, LLMAction, ObserveTarget, action_to_dict, llm_action_to_dict
@@ -85,6 +86,8 @@ class Agent:
                     error=str(exc),
                 )
                 return AgentResult(run_id, canonical, "failed", str(exc), action_number)
+            if result.output:
+                result = replace(result, output=self.scope.filter_tool_output(action, result.output))
             if result.success:
                 self.audit.log(
                     run_id,

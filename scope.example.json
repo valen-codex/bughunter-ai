@@ -2,7 +2,7 @@
   "authorized": true,
   "authorization_reference": "ticket-or-written-authorization-reference",
   "targets": ["https://example.com"],
-  "allowed_tools": ["target_metadata", "subfinder"],
+  "allowed_tools": ["target_metadata", "subfinder", "httpx", "dnsx", "dig", "katana", "gau"],
   "max_actions": 4,
   "max_timeout_seconds": 10,
   "max_risk_level": "low",

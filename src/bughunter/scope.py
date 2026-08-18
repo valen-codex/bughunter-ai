@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass
 from pathlib import Path
+from collections.abc import Mapping
+from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from .actions import Action, Finish, ObserveTarget, validate_domain_syntax
+from .actions import Action, Finish, ObserveTarget, validate_domain_syntax, validate_target_syntax
 from .errors import ConfigurationError, ScopeViolation
 from .tools import ExecutionMode, RiskLevel, SchemaValueType, ToolDefinition
 
@@ -118,6 +120,9 @@ class ScopeValidator:
 
     def validate_target(self, target: str) -> str:
         canonical = normalize_target(target)
+        hostname = (urlsplit(canonical).hostname or "").rstrip(".").lower()
+        if self._is_excluded(hostname):
+            raise ScopeViolation(f"domain is excluded by the scope policy: {hostname}")
         if canonical not in self.policy.targets:
             raise ScopeViolation(f"target is not in the approved scope: {canonical}")
         return canonical
@@ -176,6 +181,85 @@ class ScopeValidator:
             raise ScopeViolation("active tools are not allowed by the scope policy")
         if tool.explicit_approval_required and tool.name not in self.policy.approved_tools:
             raise ScopeViolation(f"tool requires explicit approval: {tool.name}")
+
+    def filter_tool_output(self, action: ObserveTarget, output: Mapping[str, Any]) -> dict[str, Any]:
+        """Remove evidence that falls outside the input target or exclusions."""
+
+        sanitized = dict(output)
+        if action.tool in {"subfinder", "dnsx", "dig", "gau"}:
+            root = validate_domain_syntax(action.target)
+            if isinstance(sanitized.get("discovered_domains"), list):
+                sanitized["discovered_domains"] = [
+                    domain
+                    for domain in sanitized["discovered_domains"]
+                    if isinstance(domain, str) and self._domain_result_allowed(domain, root)
+                ]
+            if isinstance(sanitized.get("records"), list):
+                sanitized["records"] = [
+                    record
+                    for record in sanitized["records"]
+                    if isinstance(record, Mapping)
+                    and isinstance(record.get("name"), str)
+                    and self._domain_result_allowed(record["name"], root)
+                ]
+            if isinstance(sanitized.get("discovered_urls"), list):
+                allow_subdomains = action.tool == "gau"
+                sanitized["discovered_urls"] = [
+                    url
+                    for url in sanitized["discovered_urls"]
+                    if isinstance(url, str) and self._url_result_allowed(url, root, allow_subdomains)
+                ]
+        elif action.tool == "httpx" and isinstance(sanitized.get("results"), list):
+            approved_origin = normalize_target(action.target)
+            sanitized["results"] = [
+                result
+                for result in sanitized["results"]
+                if isinstance(result, Mapping)
+                and isinstance(result.get("url"), str)
+                and self._same_origin_result(result["url"], approved_origin)
+            ]
+        elif action.tool == "katana" and isinstance(sanitized.get("discovered_urls"), list):
+            approved_origin = normalize_target(action.target)
+            sanitized["discovered_urls"] = [
+                url
+                for url in sanitized["discovered_urls"]
+                if isinstance(url, str) and self._same_origin_result(url, approved_origin)
+            ]
+        for result_key in ("discovered_domains", "records", "discovered_urls", "results", "answers"):
+            if result_key in sanitized and isinstance(sanitized[result_key], list):
+                sanitized["count"] = len(sanitized[result_key])
+                break
+        return sanitized
+
+    def _is_excluded(self, domain: str) -> bool:
+        return domain in self.policy.excluded_domains or any(
+            domain.endswith(f".{excluded}") for excluded in self.policy.excluded_domains
+        )
+
+    def _domain_result_allowed(self, domain: str, root: str) -> bool:
+        try:
+            canonical = validate_domain_syntax(domain)
+        except Exception:
+            return False
+        return canonical == root or canonical.endswith(f".{root}") and not self._is_excluded(canonical)
+
+    def _url_result_allowed(self, url: str, root: str, allow_subdomains: bool) -> bool:
+        try:
+            validate_target_syntax(url)
+            hostname = (urlsplit(url).hostname or "").rstrip(".").lower()
+        except Exception:
+            return False
+        if self._is_excluded(hostname):
+            return False
+        return hostname == root or allow_subdomains and hostname.endswith(f".{root}")
+
+    @staticmethod
+    def _same_origin_result(url: str, approved_origin: str) -> bool:
+        try:
+            candidate = normalize_target(url)
+        except ScopeViolation:
+            return False
+        return candidate == approved_origin
 
 
 def load_scope(path: Path) -> ScopePolicy:

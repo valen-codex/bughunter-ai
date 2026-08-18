@@ -97,9 +97,20 @@ def test_dry_run_validates_without_invoking_tool(monkeypatch) -> None:
 
 def test_registry_rejects_curl_and_exposes_only_registered_tools() -> None:
     registry = default_registry()
-    assert registry.names() == {"target_metadata", "subfinder"}
+    assert registry.names() == {"target_metadata", "subfinder", "httpx", "dnsx", "dig", "katana", "gau"}
     with pytest.raises(ToolExecutionError):
         registry.get("curl")
+
+
+def test_reconnaissance_registry_metadata_is_typed_and_safe() -> None:
+    registry = default_registry()
+    for name in ("httpx", "dnsx", "dig", "katana", "gau"):
+        tool = registry.get(name)
+        assert tool.category == "reconnaissance"
+        assert tool.risk_level is RiskLevel.LOW
+        assert tool.execution_mode is ExecutionMode.PASSIVE
+        assert tool.explicit_approval_required is False
+        assert tool.input_schema.allow_extra_fields is False
 
 
 def test_target_metadata_reaches_registered_executor(monkeypatch) -> None:
