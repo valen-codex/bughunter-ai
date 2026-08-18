@@ -13,10 +13,10 @@ class FakeProvider:
         self.actions = [
             parse_action({
                 "action": "observe_target",
-                "args": {"target": "https://example.com", "tool": "fixture", "timeout_seconds": 1},
+                "args": {"target": "https://example.com", "tool": "target_metadata", "timeout_seconds": 1},
                 "rationale": "Collect safe fixture evidence.",
-            }),
-            parse_action({"action": "finish", "args": {}, "rationale": "assessment complete"}),
+            }, {"target_metadata"}),
+            parse_action({"action": "finish", "args": {}, "rationale": "assessment complete"}, {"target_metadata"}),
         ]
 
     def propose(self, target, observations):
@@ -28,11 +28,11 @@ def test_agent_validates_then_logs_execution(tmp_path) -> None:
         "authorized": True,
         "authorization_reference": "approval-1",
         "targets": ["https://example.com"],
-        "allowed_tools": ["fixture"],
+        "allowed_tools": ["target_metadata"],
         "max_actions": 3,
     })
     registry = ToolRegistry()
-    registry.register(ToolDefinition("fixture", "test-only", lambda action: {"evidence": "safe"}, max_timeout_seconds=2))
+    registry.register(ToolDefinition("target_metadata", "test-only", lambda action: {"evidence": "safe"}, max_timeout_seconds=2))
     executor = SafeExecutor(registry, rate_limiter=RateLimiter(0))
     audit_path = tmp_path / "audit.jsonl"
     try:

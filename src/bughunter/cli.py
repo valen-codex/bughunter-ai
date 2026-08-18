@@ -43,7 +43,7 @@ def main(argv: list[str] | None = None) -> int:
         executor = SafeExecutor(registry, max_concurrency=config.max_concurrency)
         try:
             result = Agent(
-                provider=LiteLLMProvider(args.model or config.model),
+                provider=LiteLLMProvider(args.model or config.model, registry),
                 scope=ScopeValidator(policy),
                 registry=registry,
                 executor=executor,

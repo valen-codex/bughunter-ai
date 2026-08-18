@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Mapping
+from collections.abc import Callable
+from typing import Any, Mapping
 from urllib.request import Request, urlopen
 
 from .actions import Action, ObserveTarget
 from .errors import ToolExecutionError
 
-ToolHandler: type = Callable[[Action], Mapping[str, Any]]
+ToolHandler = Callable[[Action], Mapping[str, Any]]
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,12 @@ class ToolRegistry:
 
     def names(self) -> frozenset[str]:
         return frozenset(self._tools)
+
+    def catalog(self) -> tuple[dict[str, str], ...]:
+        return tuple(
+            {"name": tool.name, "description": tool.description}
+            for tool in sorted(self._tools.values(), key=lambda item: item.name)
+        )
 
 
 def _target_metadata(action: Action) -> Mapping[str, Any]:

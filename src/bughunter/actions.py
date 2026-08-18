@@ -7,6 +7,7 @@ from enum import Enum
 import ipaddress
 import math
 import re
+from collections.abc import Collection
 from typing import Any, TypeAlias
 from urllib.parse import urlsplit
 
@@ -116,11 +117,12 @@ def _validate_target_syntax(target: str) -> None:
             raise ActionValidationError("observe_target.args.target has an invalid hostname")
 
 
-def parse_action(data: Any) -> LLMAction:
+def parse_action(data: Any, registered_tools: Collection[str]) -> LLMAction:
     """Parse the strict JSON envelope returned by the LLM."""
 
     if not isinstance(data, dict):
         raise ActionValidationError("LLM action must be a JSON object")
+    registered_tool_names = frozenset(registered_tools)
     _strict_keys(data, {"action", "args", "rationale"})
     raw_action = data.get("action")
     if not isinstance(raw_action, str):
@@ -144,6 +146,8 @@ def parse_action(data: Any) -> LLMAction:
             raise ActionValidationError("observe_target.args.target must be a non-empty string")
         if not isinstance(tool, str) or not tool.strip():
             raise ActionValidationError("observe_target.args.tool must be a non-empty string")
+        if tool not in registered_tool_names:
+            raise ActionValidationError(f"tool is not registered: {tool}")
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
             raise ActionValidationError("observe_target.args.timeout_seconds must be numeric")
         if not math.isfinite(float(timeout)) or not 0 < float(timeout) <= 60:
