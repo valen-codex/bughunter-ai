@@ -5,12 +5,12 @@ from __future__ import annotations
 import json
 from typing import Any, Mapping, Protocol, Sequence
 
-from .actions import Action, parse_action
+from .actions import LLMAction, parse_action
 from .errors import BugHunterError
 
 
 class LLMProvider(Protocol):
-    def propose(self, target: str, observations: Sequence[Mapping[str, Any]]) -> Action:
+    def propose(self, target: str, observations: Sequence[Mapping[str, Any]]) -> LLMAction:
         ...
 
 
@@ -22,16 +22,20 @@ class LiteLLMProvider:
     def __init__(self, model: str) -> None:
         self.model = model
 
-    def propose(self, target: str, observations: Sequence[Mapping[str, Any]]) -> Action:
+    def propose(self, target: str, observations: Sequence[Mapping[str, Any]]) -> LLMAction:
         try:
             from litellm import completion
         except ImportError as exc:
             raise LLMProviderError("LiteLLM is not installed; install the package dependencies first") from exc
         system = (
-            "You are a security assessment planning assistant. Return exactly one JSON action. "
+            "You are a security assessment planning assistant. Return exactly one JSON object with "
+            "the fields action, args, and rationale. "
+            "For observe_target, args must contain target, tool, and timeout_seconds. "
+            "For finish, args must be an empty object. "
             "You do not decide authorization, scope, tool allowlists, or safety policy. "
             "Only propose observe_target using an already allowlisted read-only tool, or finish. "
-            "Never propose exploitation, brute force, payload delivery, or arbitrary commands."
+            "Never add extra fields or propose exploitation, brute force, payload delivery, "
+            "credential theft, phishing, persistence, destructive actions, or arbitrary commands."
         )
         user = json.dumps({"target": target, "observations": list(observations)}, sort_keys=True)
         try:

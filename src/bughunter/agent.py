@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any
 
-from .actions import Finish, ObserveTarget, action_to_dict
+from .actions import Finish, LLMAction, action_to_dict, llm_action_to_dict
 from .audit import AuditLogger
 from .errors import BugHunterError
 from .executor import SafeExecutor, ToolExecutionResult
@@ -38,8 +38,11 @@ class Agent:
         observations: list[dict[str, Any]] = []
         for action_number in range(1, self.scope.policy.max_actions + 1):
             try:
-                action = self.provider.propose(canonical, observations)
-                self.audit.log(run_id, "action_proposed", action_number=action_number, action=action_to_dict(action))
+                proposal = self.provider.propose(canonical, observations)
+                if not isinstance(proposal, LLMAction):
+                    raise BugHunterError("LLM provider returned an invalid action envelope")
+                self.audit.log(run_id, "action_proposed", action_number=action_number, action=llm_action_to_dict(proposal))
+                action = proposal.to_internal_action()
                 self.scope.validate_action(action)
             except BugHunterError as exc:
                 self.audit.log(run_id, "action_rejected", action_number=action_number, error=str(exc))

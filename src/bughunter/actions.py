@@ -3,7 +3,12 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+from enum import Enum
+import ipaddress
+import math
+import re
 from typing import Any, TypeAlias
+from urllib.parse import urlsplit
 
 from .errors import ActionValidationError
 
@@ -31,10 +36,55 @@ class Finish:
 Action: TypeAlias = ObserveTarget | Finish
 
 
+class ActionName(str, Enum):
+    OBSERVE_TARGET = "observe_target"
+    FINISH = "finish"
+
+
+@dataclass(frozen=True)
+class ObserveTargetArgs:
+    target: str
+    tool: str
+    timeout_seconds: float
+
+
+@dataclass(frozen=True)
+class FinishArgs:
+    pass
+
+
+@dataclass(frozen=True)
+class LLMAction:
+    action: ActionName
+    args: ObserveTargetArgs | FinishArgs
+    rationale: str
+
+    def to_internal_action(self) -> Action:
+        if self.action is ActionName.OBSERVE_TARGET:
+            if not isinstance(self.args, ObserveTargetArgs):
+                raise ActionValidationError("observe_target requires observe_target args")
+            return ObserveTarget(
+                target=self.args.target,
+                tool=self.args.tool,
+                timeout_seconds=self.args.timeout_seconds,
+            )
+        if not isinstance(self.args, FinishArgs):
+            raise ActionValidationError("finish requires empty args")
+        return Finish(summary=self.rationale)
+
+
 def action_to_dict(action: Action) -> dict[str, Any]:
     data = asdict(action)
     data["kind"] = action.kind
     return data
+
+
+def llm_action_to_dict(action: LLMAction) -> dict[str, Any]:
+    if isinstance(action.args, ObserveTargetArgs):
+        args = asdict(action.args)
+    else:
+        args = {}
+    return {"action": action.action.value, "args": args, "rationale": action.rationale}
 
 
 def _strict_keys(data: dict[str, Any], allowed: set[str]) -> None:
@@ -43,34 +93,69 @@ def _strict_keys(data: dict[str, Any], allowed: set[str]) -> None:
         raise ActionValidationError(f"unknown action fields: {sorted(unknown)}")
 
 
-def parse_action(data: Any) -> Action:
-    """Parse one strict JSON-compatible action object."""
+def _validate_target_syntax(target: str) -> None:
+    if any(ord(character) < 0x20 for character in target):
+        raise ActionValidationError("observe_target.args.target contains control characters")
+    parsed = urlsplit(target)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ActionValidationError("observe_target.args.target must be an HTTP(S) URL")
+    if parsed.username or parsed.password or parsed.fragment:
+        raise ActionValidationError("observe_target.args.target cannot contain credentials or fragments")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ActionValidationError("observe_target.args.target has an invalid port") from exc
+    if port is not None and not 1 <= port <= 65535:
+        raise ActionValidationError("observe_target.args.target has an invalid port")
+    hostname = parsed.hostname.rstrip(".")
+    try:
+        ipaddress.ip_address(hostname)
+    except ValueError:
+        label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+        if not re.fullmatch(rf"{label}(?:\.{label})*", hostname):
+            raise ActionValidationError("observe_target.args.target has an invalid hostname")
+
+
+def parse_action(data: Any) -> LLMAction:
+    """Parse the strict JSON envelope returned by the LLM."""
 
     if not isinstance(data, dict):
-        raise ActionValidationError("action must be a JSON object")
-    if "action" in data:
-        if set(data) != {"action"} or not isinstance(data["action"], dict):
-            raise ActionValidationError("wrapped action must contain only an action object")
-        data = data["action"]
-    kind = data.get("kind")
-    if kind == "observe_target":
-        _strict_keys(data, {"kind", "target", "tool", "timeout_seconds"})
-        target = data.get("target")
-        tool = data.get("tool", "target_metadata")
-        timeout = data.get("timeout_seconds", 10.0)
+        raise ActionValidationError("LLM action must be a JSON object")
+    _strict_keys(data, {"action", "args", "rationale"})
+    raw_action = data.get("action")
+    if not isinstance(raw_action, str):
+        raise ActionValidationError("action must be a string")
+    try:
+        action_name = ActionName(raw_action)
+    except ValueError as exc:
+        raise ActionValidationError(f"unknown action: {raw_action}") from exc
+    args = data.get("args")
+    rationale = data.get("rationale")
+    if not isinstance(args, dict):
+        raise ActionValidationError("args must be an object")
+    if not isinstance(rationale, str) or not rationale.strip():
+        raise ActionValidationError("rationale must be a non-empty string")
+    if action_name is ActionName.OBSERVE_TARGET:
+        _strict_keys(args, {"target", "tool", "timeout_seconds"})
+        target = args.get("target")
+        tool = args.get("tool")
+        timeout = args.get("timeout_seconds")
         if not isinstance(target, str) or not target.strip():
-            raise ActionValidationError("observe_target.target must be a non-empty string")
+            raise ActionValidationError("observe_target.args.target must be a non-empty string")
         if not isinstance(tool, str) or not tool.strip():
-            raise ActionValidationError("observe_target.tool must be a non-empty string")
+            raise ActionValidationError("observe_target.args.tool must be a non-empty string")
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-            raise ActionValidationError("observe_target.timeout_seconds must be numeric")
-        if not 0 < float(timeout) <= 60:
-            raise ActionValidationError("observe_target.timeout_seconds must be between 0 and 60")
-        return ObserveTarget(target=target, tool=tool, timeout_seconds=float(timeout))
-    if kind == "finish":
-        _strict_keys(data, {"kind", "summary"})
-        summary = data.get("summary")
-        if not isinstance(summary, str) or not summary.strip():
-            raise ActionValidationError("finish.summary must be a non-empty string")
-        return Finish(summary=summary.strip())
-    raise ActionValidationError("action.kind must be observe_target or finish")
+            raise ActionValidationError("observe_target.args.timeout_seconds must be numeric")
+        if not math.isfinite(float(timeout)) or not 0 < float(timeout) <= 60:
+            raise ActionValidationError("observe_target.args.timeout_seconds must be between 0 and 60")
+        _validate_target_syntax(target)
+        return LLMAction(
+            action=action_name,
+            args=ObserveTargetArgs(target=target, tool=tool, timeout_seconds=float(timeout)),
+            rationale=rationale.strip(),
+        )
+    _strict_keys(args, set())
+    return LLMAction(action=action_name, args=FinishArgs(), rationale=rationale.strip())
+
+
+parse_llm_action = parse_action

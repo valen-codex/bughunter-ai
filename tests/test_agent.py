@@ -1,6 +1,6 @@
 import json
 
-from bughunter.actions import Finish, ObserveTarget
+from bughunter.actions import parse_action
 from bughunter.agent import Agent
 from bughunter.audit import AuditLogger
 from bughunter.executor import RateLimiter, SafeExecutor
@@ -10,7 +10,14 @@ from bughunter.tools import ToolDefinition, ToolRegistry
 
 class FakeProvider:
     def __init__(self) -> None:
-        self.actions = [ObserveTarget("https://example.com", "fixture", 1), Finish("assessment complete")]
+        self.actions = [
+            parse_action({
+                "action": "observe_target",
+                "args": {"target": "https://example.com", "tool": "fixture", "timeout_seconds": 1},
+                "rationale": "Collect safe fixture evidence.",
+            }),
+            parse_action({"action": "finish", "args": {}, "rationale": "assessment complete"}),
+        ]
 
     def propose(self, target, observations):
         return self.actions.pop(0)
