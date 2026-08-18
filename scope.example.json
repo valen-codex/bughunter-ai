@@ -1,0 +1,8 @@
+{
+  "authorized": true,
+  "authorization_reference": "ticket-or-written-authorization-reference",
+  "targets": ["https://example.com"],
+  "allowed_tools": ["target_metadata"],
+  "max_actions": 4,
+  "max_timeout_seconds": 10
+}

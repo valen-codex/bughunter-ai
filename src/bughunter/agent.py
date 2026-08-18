@@ -1,0 +1,62 @@
+"""Small bounded agent loop with policy checks before execution."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any
+
+from .actions import Finish, ObserveTarget, action_to_dict
+from .audit import AuditLogger
+from .errors import BugHunterError
+from .executor import SafeExecutor, ToolExecutionResult
+from .llm import LLMProvider
+from .scope import ScopeValidator
+from .tools import ToolRegistry
+
+
+@dataclass(frozen=True)
+class AgentResult:
+    run_id: str
+    target: str
+    status: str
+    summary: str
+    actions: int
+
+
+class Agent:
+    def __init__(self, provider: LLMProvider, scope: ScopeValidator, registry: ToolRegistry, executor: SafeExecutor, audit: AuditLogger) -> None:
+        self.provider = provider
+        self.scope = scope
+        self.registry = registry
+        self.executor = executor
+        self.audit = audit
+
+    def run(self, target: str) -> AgentResult:
+        canonical = self.scope.validate_target(target)
+        run_id = self.audit.new_run_id()
+        self.audit.log(run_id, "run_started", target=canonical, authorization_reference=self.scope.policy.authorization_reference)
+        observations: list[dict[str, Any]] = []
+        for action_number in range(1, self.scope.policy.max_actions + 1):
+            try:
+                action = self.provider.propose(canonical, observations)
+                self.audit.log(run_id, "action_proposed", action_number=action_number, action=action_to_dict(action))
+                self.scope.validate_action(action)
+            except BugHunterError as exc:
+                self.audit.log(run_id, "action_rejected", action_number=action_number, error=str(exc))
+                return AgentResult(run_id, canonical, "blocked", str(exc), action_number)
+            except Exception as exc:
+                self.audit.log(run_id, "agent_error", action_number=action_number, error=str(exc))
+                return AgentResult(run_id, canonical, "failed", "agent provider failed", action_number)
+            if isinstance(action, Finish):
+                self.audit.log(run_id, "run_finished", summary=action.summary, actions=action_number)
+                return AgentResult(run_id, canonical, "finished", action.summary, action_number)
+            result = self.executor.execute(action)
+            observations.append({"action": action_to_dict(action), "result": _result_to_dict(result)})
+            self.audit.log(run_id, "tool_result", action_number=action_number, result=_result_to_dict(result))
+        summary = "maximum action limit reached"
+        self.audit.log(run_id, "run_finished", summary=summary, actions=self.scope.policy.max_actions)
+        return AgentResult(run_id, canonical, "limited", summary, self.scope.policy.max_actions)
+
+
+def _result_to_dict(result: ToolExecutionResult) -> dict[str, Any]:
+    return {"success": result.success, "output": result.output, "error": result.error, "elapsed_ms": result.elapsed_ms}

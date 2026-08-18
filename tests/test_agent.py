@@ -1,0 +1,37 @@
+import json
+
+from bughunter.actions import Finish, ObserveTarget
+from bughunter.agent import Agent
+from bughunter.audit import AuditLogger
+from bughunter.executor import RateLimiter, SafeExecutor
+from bughunter.scope import ScopePolicy, ScopeValidator
+from bughunter.tools import ToolDefinition, ToolRegistry
+
+
+class FakeProvider:
+    def __init__(self) -> None:
+        self.actions = [ObserveTarget("https://example.com", "fixture", 1), Finish("assessment complete")]
+
+    def propose(self, target, observations):
+        return self.actions.pop(0)
+
+
+def test_agent_validates_then_logs_execution(tmp_path) -> None:
+    policy = ScopePolicy.from_mapping({
+        "authorized": True,
+        "authorization_reference": "approval-1",
+        "targets": ["https://example.com"],
+        "allowed_tools": ["fixture"],
+        "max_actions": 3,
+    })
+    registry = ToolRegistry()
+    registry.register(ToolDefinition("fixture", "test-only", lambda action: {"evidence": "safe"}, max_timeout_seconds=2))
+    executor = SafeExecutor(registry, rate_limiter=RateLimiter(0))
+    audit_path = tmp_path / "audit.jsonl"
+    try:
+        result = Agent(FakeProvider(), ScopeValidator(policy), registry, executor, AuditLogger(audit_path)).run("https://example.com")
+    finally:
+        executor.close()
+    assert result.status == "finished"
+    events = [json.loads(line)["event"] for line in audit_path.read_text().splitlines()]
+    assert events == ["run_started", "action_proposed", "tool_result", "action_proposed", "run_finished"]

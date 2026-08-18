@@ -1,0 +1,103 @@
+"""Authorization and scope policy enforced outside the LLM."""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from urllib.parse import urlsplit, urlunsplit
+
+from .actions import Action, Finish, ObserveTarget
+from .errors import ConfigurationError, ScopeViolation
+
+
+def normalize_target(value: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ScopeViolation("target must be a non-empty string")
+    raw = value.strip()
+    parsed = urlsplit(raw if "://" in raw else f"https://{raw}")
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ScopeViolation("target must be an HTTP(S) host or URL")
+    if parsed.username or parsed.password or parsed.fragment:
+        raise ScopeViolation("target cannot contain credentials or fragments")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ScopeViolation("target has an invalid port") from exc
+    hostname = parsed.hostname.rstrip(".").lower()
+    if ":" in hostname and not hostname.startswith("["):
+        hostname = f"[{hostname}]"
+    netloc = hostname if port is None else f"{hostname}:{port}"
+    return urlunsplit((parsed.scheme, netloc, "", "", ""))
+
+
+@dataclass(frozen=True)
+class ScopePolicy:
+    authorized: bool
+    targets: frozenset[str]
+    allowed_tools: frozenset[str]
+    authorization_reference: str
+    max_actions: int = 8
+    max_timeout_seconds: float = 15.0
+
+    @classmethod
+    def from_mapping(cls, data: object) -> "ScopePolicy":
+        if not isinstance(data, dict):
+            raise ConfigurationError("scope file must contain a JSON object")
+        if data.get("authorized") is not True:
+            raise ConfigurationError("scope file must explicitly set authorized to true")
+        raw_targets = data.get("targets")
+        raw_tools = data.get("allowed_tools")
+        reference = data.get("authorization_reference")
+        if not isinstance(raw_targets, list) or not raw_targets:
+            raise ConfigurationError("scope.targets must be a non-empty list")
+        if not isinstance(raw_tools, list) or not raw_tools:
+            raise ConfigurationError("scope.allowed_tools must be a non-empty list")
+        if not isinstance(reference, str) or not reference.strip():
+            raise ConfigurationError("scope.authorization_reference is required")
+        try:
+            targets = frozenset(normalize_target(item) for item in raw_targets)
+        except ScopeViolation as exc:
+            raise ConfigurationError(str(exc)) from exc
+        tools = frozenset(item.strip() for item in raw_tools if isinstance(item, str) and item.strip())
+        if not tools:
+            raise ConfigurationError("scope.allowed_tools must contain tool names")
+        max_actions = data.get("max_actions", 8)
+        max_timeout = data.get("max_timeout_seconds", 15.0)
+        if isinstance(max_actions, bool) or not isinstance(max_actions, int) or not 1 <= max_actions <= 100:
+            raise ConfigurationError("scope.max_actions must be an integer between 1 and 100")
+        if isinstance(max_timeout, bool) or not isinstance(max_timeout, (int, float)) or not 0 < float(max_timeout) <= 60:
+            raise ConfigurationError("scope.max_timeout_seconds must be between 0 and 60")
+        return cls(True, targets, tools, reference.strip(), max_actions, float(max_timeout))
+
+
+class ScopeValidator:
+    def __init__(self, policy: ScopePolicy) -> None:
+        self.policy = policy
+
+    def validate_target(self, target: str) -> str:
+        canonical = normalize_target(target)
+        if canonical not in self.policy.targets:
+            raise ScopeViolation(f"target is not in the approved scope: {canonical}")
+        return canonical
+
+    def validate_action(self, action: Action) -> None:
+        if isinstance(action, Finish):
+            return
+        if not isinstance(action, ObserveTarget):
+            raise ScopeViolation("unsupported action type")
+        self.validate_target(action.target)
+        if action.tool not in self.policy.allowed_tools:
+            raise ScopeViolation(f"tool is not allowed by the scope policy: {action.tool}")
+        if action.timeout_seconds > self.policy.max_timeout_seconds:
+            raise ScopeViolation("action timeout exceeds the scope policy")
+
+
+def load_scope(path: Path) -> ScopePolicy:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise ConfigurationError(f"cannot read scope file: {path}") from exc
+    except json.JSONDecodeError as exc:
+        raise ConfigurationError(f"scope file is not valid JSON: {path}") from exc
+    return ScopePolicy.from_mapping(data)
