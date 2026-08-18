@@ -32,6 +32,18 @@ def test_executor_enforces_timeout() -> None:
     assert result.error == "tool timed out"
 
 
+def test_executor_returns_registered_tool_error() -> None:
+    registry = ToolRegistry()
+    registry.register(ToolDefinition("target_metadata", "test-only", lambda action: (_ for _ in ()).throw(RuntimeError("fixture failure")), max_timeout_seconds=2))
+    executor = SafeExecutor(registry, rate_limiter=RateLimiter(0))
+    try:
+        result = executor.execute(ObserveTarget("https://example.com", tool="target_metadata", timeout_seconds=1))
+    finally:
+        executor.close()
+    assert result.success is False
+    assert result.error == "fixture failure"
+
+
 def test_registry_rejects_curl_and_exposes_only_registered_tools() -> None:
     registry = default_registry()
     assert registry.names() == {"target_metadata"}

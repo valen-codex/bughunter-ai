@@ -46,6 +46,12 @@ class Agent:
                 if isinstance(action, ObserveTarget):
                     self.registry.get(action.tool)
                 self.scope.validate_action(action)
+                self.audit.log(
+                    run_id,
+                    "action_accepted",
+                    action_number=action_number,
+                    action=action_to_dict(action),
+                )
             except BugHunterError as exc:
                 self.audit.log(run_id, "action_rejected", action_number=action_number, error=str(exc))
                 return AgentResult(run_id, canonical, "blocked", str(exc), action_number)
@@ -55,7 +61,46 @@ class Agent:
             if isinstance(action, Finish):
                 self.audit.log(run_id, "run_finished", summary=action.summary, actions=action_number)
                 return AgentResult(run_id, canonical, "finished", action.summary, action_number)
-            result = self.executor.execute(action)
+            self.audit.log(
+                run_id,
+                "tool_started",
+                action_number=action_number,
+                tool=action.tool,
+                target=action.target,
+                timeout_seconds=action.timeout_seconds,
+            )
+            try:
+                result = self.executor.execute(action)
+            except BugHunterError as exc:
+                self.audit.log(
+                    run_id,
+                    "tool_error",
+                    action_number=action_number,
+                    tool=action.tool,
+                    target=action.target,
+                    error=str(exc),
+                )
+                return AgentResult(run_id, canonical, "failed", str(exc), action_number)
+            if result.success:
+                self.audit.log(
+                    run_id,
+                    "tool_finished",
+                    action_number=action_number,
+                    tool=action.tool,
+                    target=action.target,
+                    elapsed_ms=result.elapsed_ms,
+                    evidence=result.output,
+                )
+            else:
+                self.audit.log(
+                    run_id,
+                    "tool_error",
+                    action_number=action_number,
+                    tool=action.tool,
+                    target=action.target,
+                    elapsed_ms=result.elapsed_ms,
+                    error=result.error,
+                )
             observations.append({"action": action_to_dict(action), "result": _result_to_dict(result)})
             self.audit.log(run_id, "tool_result", action_number=action_number, result=_result_to_dict(result))
         summary = "maximum action limit reached"
