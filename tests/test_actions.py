@@ -97,3 +97,4 @@ def test_parse_rejects_invalid_target(target: str) -> None:
     payload["args"]["target"] = target
     with pytest.raises(ActionValidationError):
         parse_action(payload, REGISTERED_TOOLS)
+

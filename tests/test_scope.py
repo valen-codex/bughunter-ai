@@ -3,6 +3,7 @@ import pytest
 from bughunter.actions import ObserveTarget
 from bughunter.errors import ConfigurationError, ScopeViolation
 from bughunter.scope import ScopePolicy, ScopeValidator, normalize_target
+from bughunter.tools import RiskLevel, ToolDefinition, ToolRegistry
 
 
 def policy() -> ScopePolicy:
@@ -34,3 +35,27 @@ def test_action_scope_is_checked_outside_llm() -> None:
     validator = ScopeValidator(policy())
     with pytest.raises(ScopeViolation):
         validator.validate_action(ObserveTarget("https://example.com", tool="unregistered"))
+
+
+def test_scope_rejects_tool_above_risk_policy() -> None:
+    high_risk = ToolDefinition(
+        "high_risk_fixture",
+        "test-only",
+        lambda action: {"ok": True},
+        risk_level=RiskLevel.HIGH,
+    )
+    registry = ToolRegistry()
+    registry.register(high_risk)
+    scoped_policy = ScopePolicy.from_mapping({
+        "authorized": True,
+        "authorization_reference": "written-approval-123",
+        "targets": ["https://example.com"],
+        "allowed_tools": ["high_risk_fixture"],
+        "max_risk_level": "low",
+    })
+    with pytest.raises(ScopeViolation, match="risk level"):
+        ScopeValidator(scoped_policy).validate_action(
+            ObserveTarget("https://example.com", tool="high_risk_fixture"),
+            registry.get("high_risk_fixture"),
+        )
+

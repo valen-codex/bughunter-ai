@@ -32,8 +32,11 @@ class Agent:
         self.audit = audit
 
     def run(self, target: str) -> AgentResult:
-        canonical = self.scope.validate_target(target)
+        canonical = self.scope.validate_run_target(target)
         run_id = self.audit.new_run_id()
+        set_run_id = getattr(self.provider, "set_run_id", None)
+        if callable(set_run_id):
+            set_run_id(run_id)
         self.audit.log(run_id, "run_started", target=canonical, authorization_reference=self.scope.policy.authorization_reference)
         observations: list[dict[str, Any]] = []
         for action_number in range(1, self.scope.policy.max_actions + 1):
@@ -43,9 +46,10 @@ class Agent:
                     raise BugHunterError("LLM provider returned an invalid action envelope")
                 self.audit.log(run_id, "action_proposed", action_number=action_number, action=llm_action_to_dict(proposal))
                 action = proposal.to_internal_action()
+                tool_definition = None
                 if isinstance(action, ObserveTarget):
-                    self.registry.get(action.tool)
-                self.scope.validate_action(action)
+                    tool_definition = self.registry.validate_action(action)
+                self.scope.validate_action(action, tool_definition)
                 self.audit.log(
                     run_id,
                     "action_accepted",
@@ -100,6 +104,7 @@ class Agent:
                     target=action.target,
                     elapsed_ms=result.elapsed_ms,
                     error=result.error,
+                    evidence=result.output,
                 )
             observations.append({"action": action_to_dict(action), "result": _result_to_dict(result)})
             self.audit.log(run_id, "tool_result", action_number=action_number, result=_result_to_dict(result))
@@ -110,3 +115,4 @@ class Agent:
 
 def _result_to_dict(result: ToolExecutionResult) -> dict[str, Any]:
     return {"success": result.success, "output": result.output, "error": result.error, "elapsed_ms": result.elapsed_ms}
+

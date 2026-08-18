@@ -27,12 +27,20 @@ bughunter test https://example.com
 
 The scope policy controls allowed tools, action count, and timeouts. Audit and evidence events are written to `.bughunter/audit.jsonl` by default. Override paths with `--audit-file` or environment configuration.
 
+Transient LiteLLM failures are retried at the provider boundary, with five total attempts by default and bounded exponential backoff. Configure `BUGHUNTER_LLM_MAX_ATTEMPTS`, `BUGHUNTER_LLM_RETRY_INITIAL_DELAY`, `BUGHUNTER_LLM_RETRY_MAX_DELAY`, and `BUGHUNTER_LLM_RETRY_JITTER` when needed.
+
+Use `--dry-run` to validate the planned actions and produce audit events without making the HTTP request:
+
+```bash
+bughunter test https://example.com --dry-run
+```
+
 ## Safety boundaries
 
 - Authorization and target scope are enforced by Python before and after every LLM proposal.
 - The LLM returns one typed JSON action; it cannot authorize itself or select unregistered capabilities.
-- Tools are registered Python callables with fixed names and bounded timeouts. There is no arbitrary shell execution.
-- The initial registry contains only one read-only HTTP metadata action.
+- Tools are registered Python callables with fixed names, typed input/output schemas, risk metadata, and bounded timeouts. There is no arbitrary shell execution.
+- The registry contains the read-only HTTP metadata action and an explicitly scoped subfinder enumeration action; discovered domains are evidence only and are not automatically attacked or passed to other tools.
 - Rate, concurrency, action-count, and timeout limits are enforced locally.
 
 ## Development
@@ -41,3 +49,4 @@ The scope policy controls allowed tools, action count, and timeouts. Audit and e
 python -m pip install -e '.[dev]'
 python -m pytest
 ```
+

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from enum import Enum
 import ipaddress
 import math
@@ -19,6 +19,7 @@ class ObserveTarget:
     target: str
     tool: str = "target_metadata"
     timeout_seconds: float = 10.0
+    options: dict[str, Any] = field(default_factory=dict)
 
     @property
     def kind(self) -> str:
@@ -47,6 +48,7 @@ class ObserveTargetArgs:
     target: str
     tool: str
     timeout_seconds: float
+    options: dict[str, Any] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -68,6 +70,7 @@ class LLMAction:
                 target=self.args.target,
                 tool=self.args.tool,
                 timeout_seconds=self.args.timeout_seconds,
+                options=dict(self.args.options),
             )
         if not isinstance(self.args, FinishArgs):
             raise ActionValidationError("finish requires empty args")
@@ -94,7 +97,7 @@ def _strict_keys(data: dict[str, Any], allowed: set[str]) -> None:
         raise ActionValidationError(f"unknown action fields: {sorted(unknown)}")
 
 
-def _validate_target_syntax(target: str) -> None:
+def validate_target_syntax(target: str) -> None:
     if any(ord(character) < 0x20 for character in target):
         raise ActionValidationError("observe_target.args.target contains control characters")
     parsed = urlsplit(target)
@@ -115,6 +118,26 @@ def _validate_target_syntax(target: str) -> None:
         label = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
         if not re.fullmatch(rf"{label}(?:\.{label})*", hostname):
             raise ActionValidationError("observe_target.args.target has an invalid hostname")
+
+
+def validate_domain_syntax(domain: str) -> str:
+    if not isinstance(domain, str) or not domain.strip():
+        raise ActionValidationError("domain must be a non-empty string")
+    raw = domain.strip().lower().rstrip(".")
+    if any(ord(character) < 0x21 for character in raw):
+        raise ActionValidationError("domain contains whitespace or control characters")
+    if "://" in raw or any(character in raw for character in "/:@?#"):
+        raise ActionValidationError("domain must not be a URL, IP address, or host with a port")
+    try:
+        ipaddress.ip_address(raw)
+    except ValueError:
+        pass
+    else:
+        raise ActionValidationError("domain must be a DNS name, not an IP address")
+    label = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+    if "." not in raw or not re.fullmatch(rf"{label}(?:\.{label})+", raw):
+        raise ActionValidationError("domain must be a valid fully qualified DNS name")
+    return raw
 
 
 def parse_action(data: Any, registered_tools: Collection[str]) -> LLMAction:
@@ -138,24 +161,41 @@ def parse_action(data: Any, registered_tools: Collection[str]) -> LLMAction:
     if not isinstance(rationale, str) or not rationale.strip():
         raise ActionValidationError("rationale must be a non-empty string")
     if action_name is ActionName.OBSERVE_TARGET:
-        _strict_keys(args, {"target", "tool", "timeout_seconds"})
+        _strict_keys(args, {"target", "tool", "timeout_seconds", "options"})
         target = args.get("target")
         tool = args.get("tool")
         timeout = args.get("timeout_seconds")
+        options = args.get("options", {})
         if not isinstance(target, str) or not target.strip():
             raise ActionValidationError("observe_target.args.target must be a non-empty string")
         if not isinstance(tool, str) or not tool.strip():
             raise ActionValidationError("observe_target.args.tool must be a non-empty string")
         if tool not in registered_tool_names:
             raise ActionValidationError(f"tool is not registered: {tool}")
+        if not isinstance(options, dict):
+            raise ActionValidationError("observe_target.args.options must be an object")
+        if tool == "subfinder":
+            _strict_keys(options, {"recursive", "all_sources"})
+            for option_name in ("recursive", "all_sources"):
+                if option_name in options and not isinstance(options[option_name], bool):
+                    raise ActionValidationError(f"observe_target.args.options.{option_name} must be boolean")
+            validate_domain_syntax(target)
+        else:
+            if options:
+                raise ActionValidationError(f"tool does not accept options: {tool}")
+            validate_target_syntax(target)
         if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
             raise ActionValidationError("observe_target.args.timeout_seconds must be numeric")
         if not math.isfinite(float(timeout)) or not 0 < float(timeout) <= 60:
             raise ActionValidationError("observe_target.args.timeout_seconds must be between 0 and 60")
-        _validate_target_syntax(target)
         return LLMAction(
             action=action_name,
-            args=ObserveTargetArgs(target=target, tool=tool, timeout_seconds=float(timeout)),
+            args=ObserveTargetArgs(
+                target=target,
+                tool=tool,
+                timeout_seconds=float(timeout),
+                options=dict(options),
+            ),
             rationale=rationale.strip(),
         )
     _strict_keys(args, set())
@@ -163,3 +203,4 @@ def parse_action(data: Any, registered_tools: Collection[str]) -> LLMAction:
 
 
 parse_llm_action = parse_action
+

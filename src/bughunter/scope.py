@@ -7,8 +7,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
-from .actions import Action, Finish, ObserveTarget
+from .actions import Action, Finish, ObserveTarget, validate_domain_syntax
 from .errors import ConfigurationError, ScopeViolation
+from .tools import ExecutionMode, RiskLevel, SchemaValueType, ToolDefinition
 
 
 def normalize_target(value: str) -> str:
@@ -39,6 +40,11 @@ class ScopePolicy:
     authorization_reference: str
     max_actions: int = 8
     max_timeout_seconds: float = 15.0
+    max_risk_level: RiskLevel = RiskLevel.LOW
+    allow_active_tools: bool = False
+    approved_tools: frozenset[str] = frozenset()
+    authorized_domains: frozenset[str] = frozenset()
+    excluded_domains: frozenset[str] = frozenset()
 
     @classmethod
     def from_mapping(cls, data: object) -> "ScopePolicy":
@@ -68,7 +74,42 @@ class ScopePolicy:
             raise ConfigurationError("scope.max_actions must be an integer between 1 and 100")
         if isinstance(max_timeout, bool) or not isinstance(max_timeout, (int, float)) or not 0 < float(max_timeout) <= 60:
             raise ConfigurationError("scope.max_timeout_seconds must be between 0 and 60")
-        return cls(True, targets, tools, reference.strip(), max_actions, float(max_timeout))
+        raw_risk = data.get("max_risk_level", RiskLevel.LOW.value)
+        try:
+            max_risk_level = RiskLevel(raw_risk)
+        except (TypeError, ValueError) as exc:
+            raise ConfigurationError("scope.max_risk_level must be low, medium, high, or critical") from exc
+        allow_active_tools = data.get("allow_active_tools", False)
+        if not isinstance(allow_active_tools, bool):
+            raise ConfigurationError("scope.allow_active_tools must be boolean")
+        raw_approved_tools = data.get("approved_tools", [])
+        if not isinstance(raw_approved_tools, list):
+            raise ConfigurationError("scope.approved_tools must be a list")
+        approved_tools = frozenset(
+            item.strip() for item in raw_approved_tools if isinstance(item, str) and item.strip()
+        )
+        raw_authorized_domains = data.get("authorized_domains", [])
+        raw_excluded_domains = data.get("excluded_domains", [])
+        if not isinstance(raw_authorized_domains, list) or not isinstance(raw_excluded_domains, list):
+            raise ConfigurationError("scope.authorized_domains and scope.excluded_domains must be lists")
+        try:
+            authorized_domains = frozenset(validate_domain_syntax(item) for item in raw_authorized_domains)
+            excluded_domains = frozenset(validate_domain_syntax(item) for item in raw_excluded_domains)
+        except Exception as exc:
+            raise ConfigurationError("scope domain entries must be valid DNS names") from exc
+        return cls(
+            authorized=True,
+            targets=targets,
+            allowed_tools=tools,
+            authorization_reference=reference.strip(),
+            max_actions=max_actions,
+            max_timeout_seconds=float(max_timeout),
+            max_risk_level=max_risk_level,
+            allow_active_tools=allow_active_tools,
+            approved_tools=approved_tools,
+            authorized_domains=authorized_domains,
+            excluded_domains=excluded_domains,
+        )
 
 
 class ScopeValidator:
@@ -81,16 +122,60 @@ class ScopeValidator:
             raise ScopeViolation(f"target is not in the approved scope: {canonical}")
         return canonical
 
-    def validate_action(self, action: Action) -> None:
+    def validate_run_target(self, target: str) -> str:
+        if isinstance(target, str) and "://" not in target:
+            return self.validate_domain(target)
+        return self.validate_target(target)
+
+    def validate_domain(self, domain: str) -> str:
+        try:
+            canonical = validate_domain_syntax(domain)
+        except Exception as exc:
+            raise ScopeViolation("subfinder target must be a valid root DNS domain") from exc
+        if canonical in self.policy.excluded_domains or any(
+            canonical.endswith(f".{excluded}") for excluded in self.policy.excluded_domains
+        ):
+            raise ScopeViolation(f"domain is excluded by the scope policy: {canonical}")
+        authorized_domains = set(self.policy.authorized_domains)
+        authorized_domains.update(
+            urlsplit(target).hostname.rstrip(".").lower()
+            for target in self.policy.targets
+            if urlsplit(target).hostname
+        )
+        if canonical not in authorized_domains:
+            raise ScopeViolation(f"domain is not explicitly authorized: {canonical}")
+        return canonical
+
+    def validate_action(self, action: Action, tool: ToolDefinition | None = None) -> None:
         if isinstance(action, Finish):
             return
         if not isinstance(action, ObserveTarget):
             raise ScopeViolation("unsupported action type")
-        self.validate_target(action.target)
+        target_is_domain = action.tool == "subfinder" or (
+            tool is not None
+            and tool.input_schema.fields.get("target") is not None
+            and tool.input_schema.fields["target"].value_type is SchemaValueType.DOMAIN
+        )
+        if target_is_domain:
+            self.validate_domain(action.target)
+        else:
+            self.validate_target(action.target)
         if action.tool not in self.policy.allowed_tools:
             raise ScopeViolation(f"tool is not allowed by the scope policy: {action.tool}")
         if action.timeout_seconds > self.policy.max_timeout_seconds:
             raise ScopeViolation("action timeout exceeds the scope policy")
+        if tool is None:
+            return
+        if tool.name != action.tool:
+            raise ScopeViolation("tool metadata does not match the selected tool")
+        if tool.risk_level.rank > self.policy.max_risk_level.rank:
+            raise ScopeViolation(
+                f"tool risk level is not allowed by the scope policy: {tool.risk_level.value}"
+            )
+        if tool.execution_mode is ExecutionMode.ACTIVE and not self.policy.allow_active_tools:
+            raise ScopeViolation("active tools are not allowed by the scope policy")
+        if tool.explicit_approval_required and tool.name not in self.policy.approved_tools:
+            raise ScopeViolation(f"tool requires explicit approval: {tool.name}")
 
 
 def load_scope(path: Path) -> ScopePolicy:
@@ -101,3 +186,4 @@ def load_scope(path: Path) -> ScopePolicy:
     except json.JSONDecodeError as exc:
         raise ConfigurationError(f"scope file is not valid JSON: {path}") from exc
     return ScopePolicy.from_mapping(data)
+

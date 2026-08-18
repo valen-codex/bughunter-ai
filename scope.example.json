@@ -2,7 +2,13 @@
   "authorized": true,
   "authorization_reference": "ticket-or-written-authorization-reference",
   "targets": ["https://example.com"],
-  "allowed_tools": ["target_metadata"],
+  "allowed_tools": ["target_metadata", "subfinder"],
   "max_actions": 4,
-  "max_timeout_seconds": 10
+  "max_timeout_seconds": 10,
+  "max_risk_level": "low",
+  "allow_active_tools": false,
+  "approved_tools": [],
+  "authorized_domains": ["example.com"],
+  "excluded_domains": []
 }
+

@@ -25,6 +25,7 @@ def build_parser() -> argparse.ArgumentParser:
     test.add_argument("--scope-file", type=Path, help="explicit authorization and scope JSON file")
     test.add_argument("--audit-file", type=Path, help="JSONL audit/evidence output path")
     test.add_argument("--model", help="LiteLLM model name; defaults to a Gemini model")
+    test.add_argument("--dry-run", action="store_true", help="validate and audit actions without executing tools")
     return parser
 
 
@@ -39,15 +40,24 @@ def main(argv: list[str] | None = None) -> int:
             raise BugHunterError("an authorization scope is required; use --scope-file or BUGHUNTER_SCOPE_FILE")
         policy = load_scope(scope_path)
         audit_path = args.audit_file or config.audit_file
+        audit = AuditLogger(audit_path)
         registry = default_registry()
-        executor = SafeExecutor(registry, max_concurrency=config.max_concurrency)
+        executor = SafeExecutor(registry, max_concurrency=config.max_concurrency, dry_run=args.dry_run)
         try:
             result = Agent(
-                provider=LiteLLMProvider(args.model or config.model, registry),
+                provider=LiteLLMProvider(
+                    args.model or config.model,
+                    registry,
+                    max_attempts=config.llm_max_attempts,
+                    initial_delay_seconds=config.llm_initial_delay_seconds,
+                    max_delay_seconds=config.llm_max_delay_seconds,
+                    jitter_seconds=config.llm_retry_jitter_seconds,
+                    audit=audit,
+                ),
                 scope=ScopeValidator(policy),
                 registry=registry,
                 executor=executor,
-                audit=AuditLogger(audit_path),
+                audit=audit,
             ).run(args.target)
         finally:
             executor.close()
@@ -60,3 +70,4 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

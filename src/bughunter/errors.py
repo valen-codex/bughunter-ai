@@ -16,3 +16,8 @@ class ActionValidationError(BugHunterError):
 
 class ToolExecutionError(BugHunterError):
     """A registered tool could not execute safely."""
+
+    def __init__(self, message: str, evidence: object | None = None) -> None:
+        super().__init__(message)
+        self.evidence = dict(evidence) if isinstance(evidence, dict) else {}
+
