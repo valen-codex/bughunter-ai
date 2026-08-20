@@ -135,4 +135,3 @@ def test_gau_nonzero_exit_preserves_structured_error(monkeypatch) -> None:
     assert result.success is False
     assert result.error == "gau exited with status 4"
     assert result.output["errors"] == ["gau failed"]
-

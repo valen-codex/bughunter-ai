@@ -249,4 +249,3 @@ def test_litellm_provider_audits_retry_without_secrets(monkeypatch, tmp_path) ->
     assert '"attempt": 1' in record
     assert '"model": "gemini/gemini-3.6-flash"' in record
     assert "secret-api-key-must-not-be-logged" not in record
-

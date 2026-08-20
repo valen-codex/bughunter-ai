@@ -25,6 +25,17 @@ Run the primary command:
 bughunter test https://example.com
 ```
 
+Run the optional bounded reasoning/orchestration loop with explicit limits:
+
+```bash
+bughunter test https://example.com --orchestrate --max-iterations 5 --max-actions 5 --max-runtime 120
+```
+
+The orchestrator gives Gemini structured evidence and findings, validates its
+planner response, and sends approved actions through the same registry, scope,
+active-policy, and safe-executor gates. It stops on policy rejection, repeated
+actions, budget exhaustion, provider failures, or a planner `finish` decision.
+
 The scope policy controls allowed tools, action count, and timeouts. Audit and evidence events are written to `.bughunter/audit.jsonl` by default. Override paths with `--audit-file` or environment configuration.
 
 ## Tool catalog
@@ -65,4 +76,3 @@ bughunter test https://example.com --dry-run
 python -m pip install -e '.[dev]'
 python -m pytest
 ```
-

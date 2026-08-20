@@ -121,4 +121,3 @@ def test_dnsx_audit_and_evidence(monkeypatch, tmp_path) -> None:
         "tool_result", "action_proposed", "action_accepted", "run_finished",
     ]
     assert records[4]["evidence"]["records"][0]["record_type"] == "MX"
-

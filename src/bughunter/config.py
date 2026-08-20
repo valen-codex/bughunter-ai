@@ -65,4 +65,3 @@ class AppConfig:
             llm_max_delay_seconds=_bounded_float("BUGHUNTER_LLM_RETRY_MAX_DELAY", os.environ.get("BUGHUNTER_LLM_RETRY_MAX_DELAY"), 16.0, 0.0, 120.0),
             llm_retry_jitter_seconds=_bounded_float("BUGHUNTER_LLM_RETRY_JITTER", os.environ.get("BUGHUNTER_LLM_RETRY_JITTER"), 0.25, 0.0, 10.0),
         )
-

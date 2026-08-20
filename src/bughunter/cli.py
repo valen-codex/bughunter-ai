@@ -12,6 +12,8 @@ from .config import AppConfig
 from .errors import BugHunterError
 from .executor import SafeExecutor
 from .llm import LiteLLMProvider
+from .policy import ActiveScanPolicy
+from .reasoning import BoundedOrchestrator, OrchestrationLimits
 from .scope import ScopeValidator, load_scope
 from .tools import default_registry
 
@@ -26,6 +28,13 @@ def build_parser() -> argparse.ArgumentParser:
     test.add_argument("--audit-file", type=Path, help="JSONL audit/evidence output path")
     test.add_argument("--model", help="LiteLLM model name; defaults to a Gemini model")
     test.add_argument("--dry-run", action="store_true", help="validate and audit actions without executing tools")
+    test.add_argument("--orchestrate", action="store_true", help="run bounded evidence-aware orchestration")
+    test.add_argument("--max-iterations", type=int, default=5, help="maximum reasoning iterations")
+    test.add_argument("--max-actions", type=int, help="maximum orchestrator tool actions")
+    test.add_argument("--max-runtime", type=float, default=120.0, help="maximum orchestration runtime in seconds")
+    test.add_argument("--max-evidence", type=int, default=500, help="maximum correlated evidence items")
+    test.add_argument("--max-findings", type=int, default=100, help="maximum candidate findings")
+    test.add_argument("--max-consecutive-failures", type=int, default=2, help="maximum consecutive planner/tool failures")
     return parser
 
 
@@ -42,32 +51,60 @@ def main(argv: list[str] | None = None) -> int:
         audit_path = args.audit_file or config.audit_file
         audit = AuditLogger(audit_path)
         registry = default_registry()
-        executor = SafeExecutor(registry, max_concurrency=config.max_concurrency, dry_run=args.dry_run)
+        scope_validator = ScopeValidator(policy)
+        active_policy = ActiveScanPolicy.from_scope(scope_validator)
+        executor = SafeExecutor(
+            registry,
+            max_concurrency=config.max_concurrency,
+            dry_run=args.dry_run,
+            active_policy=active_policy,
+            scope_validator=scope_validator,
+        )
         try:
-            result = Agent(
-                provider=LiteLLMProvider(
-                    args.model or config.model,
-                    registry,
-                    max_attempts=config.llm_max_attempts,
-                    initial_delay_seconds=config.llm_initial_delay_seconds,
-                    max_delay_seconds=config.llm_max_delay_seconds,
-                    jitter_seconds=config.llm_retry_jitter_seconds,
-                    audit=audit,
-                ),
-                scope=ScopeValidator(policy),
-                registry=registry,
-                executor=executor,
+            provider = LiteLLMProvider(
+                args.model or config.model,
+                registry,
+                max_attempts=config.llm_max_attempts,
+                initial_delay_seconds=config.llm_initial_delay_seconds,
+                max_delay_seconds=config.llm_max_delay_seconds,
+                jitter_seconds=config.llm_retry_jitter_seconds,
                 audit=audit,
-            ).run(args.target)
+            )
+            if args.orchestrate:
+                limits = OrchestrationLimits(
+                    max_iterations=args.max_iterations,
+                    max_actions=args.max_actions if args.max_actions is not None else min(5, policy.max_actions),
+                    max_runtime_seconds=args.max_runtime,
+                    max_evidence=args.max_evidence,
+                    max_findings=args.max_findings,
+                    max_consecutive_failures=args.max_consecutive_failures,
+                )
+                result = BoundedOrchestrator(
+                    provider=provider,
+                    scope=scope_validator,
+                    registry=registry,
+                    executor=executor,
+                    audit=audit,
+                    active_policy=active_policy,
+                    limits=limits,
+                ).run(args.target)
+            else:
+                result = Agent(
+                    provider=provider,
+                    scope=scope_validator,
+                    registry=registry,
+                    executor=executor,
+                    audit=audit,
+                    active_policy=active_policy,
+                ).run(args.target)
         finally:
             executor.close()
         print(f"{result.status}: {result.summary} ({result.actions} action(s), run {result.run_id})")
         return 0 if result.status == "finished" else 1
-    except BugHunterError as exc:
+    except (BugHunterError, ValueError) as exc:
         print(f"bughunter: {exc}", file=sys.stderr)
         return 2
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

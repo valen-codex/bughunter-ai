@@ -7,6 +7,7 @@ from dataclasses import dataclass, field, fields as dataclass_fields
 from enum import Enum
 import json
 import math
+import re
 import subprocess
 from types import MappingProxyType
 from typing import Any
@@ -46,6 +47,21 @@ class RiskLevel(str, Enum):
 class ExecutionMode(str, Enum):
     PASSIVE = "passive"
     ACTIVE = "active"
+
+
+class ToolCapability(str, Enum):
+    PASSIVE = "passive"
+    HTTP_METADATA = "http_metadata"
+    ACTIVE = "active"
+    ACTIVE_NETWORK_RECON = "active_network_recon"
+    ACTIVE_SECURITY_SCAN = "active_security_scan"
+    ACTIVE_HTTP_RECON = "active_http_recon"
+    ACTIVE_CONTENT_DISCOVERY = "active_content_discovery"
+    ACTIVE_XSS_ANALYSIS = "active_xss_analysis"
+
+    @property
+    def is_active(self) -> bool:
+        return self not in {ToolCapability.PASSIVE, ToolCapability.HTTP_METADATA}
 
 
 class ConcurrencyMode(str, Enum):
@@ -200,6 +216,7 @@ class ToolDefinition:
     output_schema: ToolOutputSchema = field(default_factory=ToolOutputSchema)
     risk_level: RiskLevel = RiskLevel.LOW
     execution_mode: ExecutionMode = ExecutionMode.PASSIVE
+    capability: ToolCapability = ToolCapability.PASSIVE
     concurrency: ConcurrencyPolicy = field(default_factory=ConcurrencyPolicy)
     rate_limit: RateLimitPolicy = field(default_factory=RateLimitPolicy)
     explicit_approval_required: bool = False
@@ -225,6 +242,8 @@ class ToolDefinition:
             raise ValueError("tool risk_level must be a RiskLevel")
         if not isinstance(self.execution_mode, ExecutionMode):
             raise ValueError("tool execution_mode must be an ExecutionMode")
+        if not isinstance(self.capability, ToolCapability):
+            raise ValueError("tool capability must be a ToolCapability")
         if not isinstance(self.concurrency, ConcurrencyPolicy):
             raise ValueError("tool concurrency must be a ConcurrencyPolicy")
         if not isinstance(self.rate_limit, RateLimitPolicy):
@@ -245,6 +264,7 @@ class ToolDefinition:
             "output_schema": self.output_schema.to_dict(),
             "risk_level": self.risk_level.value,
             "execution_mode": self.execution_mode.value,
+            "capability": self.capability.value,
             "timeout_seconds": self.timeout_seconds,
             "concurrency": self.concurrency.to_dict(),
             "rate_limit": self.rate_limit.to_dict(),
@@ -372,7 +392,19 @@ def _target_metadata(action: Action) -> Mapping[str, Any]:
 
 _DEFAULT_DNS_RECORD_TYPES = ("A", "AAAA", "CNAME", "MX", "TXT")
 _DIG_RECORD_TYPES = ("A", "AAAA", "CNAME", "MX", "NS", "TXT")
-_FIXED_EXECUTABLES = frozenset({"subfinder", "httpx", "dnsx", "dig", "katana", "gau"})
+_FIXED_EXECUTABLES = frozenset({
+    "subfinder",
+    "httpx",
+    "dnsx",
+    "dig",
+    "katana",
+    "gau",
+    "naabu",
+    "nuclei",
+    "arjun",
+    "ffuf",
+    "dalfox",
+})
 
 
 def _stderr_lines(stderr: str) -> list[str]:
@@ -419,20 +451,23 @@ def _execute_fixed_command(
     command: list[str],
     timeout: float,
     evidence_builder: Callable[[int | None, bool, list[str]], dict[str, Any]],
+    input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     if executable not in _FIXED_EXECUTABLES or not command or command[0] != executable:
         raise ToolExecutionError("internal command construction rejected")
     if any(not isinstance(argument, str) for argument in command):
         raise ToolExecutionError("internal command arguments must be strings")
     try:
-        return subprocess.run(
-            command,
-            shell=False,
-            check=False,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
+        run_options: dict[str, Any] = {
+            "shell": False,
+            "check": False,
+            "capture_output": True,
+            "text": True,
+            "timeout": timeout,
+        }
+        if input_text is not None:
+            run_options["input"] = input_text
+        return subprocess.run(command, **run_options)
     except subprocess.TimeoutExpired as exc:
         raise ToolExecutionError(
             f"{executable} timed out",
@@ -813,6 +848,407 @@ def _gau(action: Action) -> Mapping[str, Any]:
     return evidence
 
 
+def _active_target_host(target: str) -> str:
+    normalized = _normalize_url(target)
+    hostname = (urlsplit(normalized).hostname or "").lower().rstrip(".")
+    if not hostname:
+        raise ToolExecutionError("active target has no hostname")
+    return hostname
+
+
+def _naabu_evidence(
+    target: str,
+    options: Mapping[str, Any],
+    ports: list[dict[str, Any]],
+    return_code: int | None,
+    timed_out: bool,
+    errors: list[str],
+) -> dict[str, Any]:
+    return {
+        "target": target,
+        "ports": ports,
+        "count": len(ports),
+        "execution": _execution("naabu", return_code, timed_out, options),
+        "errors": errors,
+    }
+
+
+def _parse_naabu_output(stdout: str, target: str) -> list[dict[str, Any]]:
+    target_host = _active_target_host(target)
+    ports: dict[tuple[str, int], dict[str, Any]] = {}
+    for line in stdout.splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        payload: Any
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            payload = None
+        if isinstance(payload, dict):
+            host = payload.get("host") or payload.get("hostname")
+            port = payload.get("port")
+            protocol = payload.get("protocol")
+            state = payload.get("status") or payload.get("state")
+        else:
+            host, port, protocol, state = _parse_host_port_line(raw)
+        if not isinstance(host, str) or host.lower().rstrip(".") != target_host:
+            continue
+        if isinstance(port, str) and port.isdigit():
+            port = int(port)
+        if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
+            continue
+        result: dict[str, Any] = {"host": target_host, "port": port}
+        if isinstance(protocol, str) and protocol.strip():
+            result["protocol"] = protocol.strip()[:32]
+        if isinstance(state, str) and state.strip():
+            result["state"] = state.strip()[:32]
+        ports[(target_host, port)] = result
+    return [ports[key] for key in sorted(ports)]
+
+
+def _parse_host_port_line(value: str) -> tuple[str | None, int | None, str | None, str | None]:
+    if value.count(":") != 1:
+        return None, None, None, None
+    host, raw_port = value.rsplit(":", 1)
+    return host.strip(), int(raw_port) if raw_port.strip().isdigit() else None, None, None
+
+
+def _naabu(action: Action) -> Mapping[str, Any]:
+    if not isinstance(action, ObserveTarget):
+        raise ToolExecutionError("naabu requires observe_target")
+    target = _normalize_url(action.target)
+    host = _active_target_host(target)
+    raw_options = action.options or {}
+    options = {
+        "top_ports": str(raw_options.get("top_ports", "100")),
+        "max_requests": int(raw_options.get("max_requests", 1)),
+        "max_concurrency": int(raw_options.get("max_concurrency", 1)),
+        "rate_limit_seconds": float(raw_options.get("rate_limit_seconds", 1.0)),
+    }
+    command = ["naabu", "-host", host, "-top-ports", options["top_ports"], "-silent", "-json", "-rate", "50"]
+    completed = _execute_fixed_command(
+        "naabu",
+        command,
+        action.timeout_seconds,
+        lambda return_code, timed_out, errors: _naabu_evidence(target, options, [], return_code, timed_out, errors),
+    )
+    ports = _parse_naabu_output(completed.stdout or "", target)
+    evidence = _naabu_evidence(target, options, ports, completed.returncode, False, _stderr_lines(completed.stderr or ""))
+    if completed.returncode != 0:
+        raise ToolExecutionError(f"naabu exited with status {completed.returncode}", evidence=evidence)
+    return evidence
+
+
+_SAFE_NUCLEI_CATEGORIES = frozenset({"exposure", "misconfiguration", "informational", "technology"})
+
+
+def _nuclei_evidence(
+    target: str,
+    options: Mapping[str, Any],
+    findings: list[dict[str, Any]],
+    return_code: int | None,
+    timed_out: bool,
+    errors: list[str],
+) -> dict[str, Any]:
+    return {
+        "target": target,
+        "findings": findings,
+        "count": len(findings),
+        "execution": _execution("nuclei", return_code, timed_out, options),
+        "errors": errors,
+    }
+
+
+def _parse_nuclei_output(stdout: str, target: str, maximum: int) -> list[dict[str, Any]]:
+    findings: dict[tuple[str, str], dict[str, Any]] = {}
+    for line in stdout.splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        matched = payload.get("matched-at") or payload.get("matched_at") or payload.get("url") or target
+        if not isinstance(matched, str):
+            continue
+        try:
+            matched = _normalize_url(matched)
+        except ActionValidationError:
+            continue
+        if not _same_authorized_origin(matched, target):
+            continue
+        template_id = payload.get("template-id") or payload.get("template_id") or "unknown"
+        if not isinstance(template_id, str) or not template_id.strip():
+            continue
+        info = payload.get("info")
+        result: dict[str, Any] = {"template_id": template_id.strip()[:200], "matched_at": matched}
+        if isinstance(payload.get("severity"), str):
+            result["severity"] = payload["severity"][:32]
+        if isinstance(info, dict):
+            if isinstance(info.get("name"), str):
+                result["name"] = info["name"][:200]
+            if isinstance(info.get("description"), str):
+                result["description"] = info["description"][:500]
+        elif isinstance(info, str):
+            result["description"] = info[:500]
+        key = (result["template_id"], matched)
+        previous = findings.get(key)
+        if previous is None or len(result) > len(previous):
+            findings[key] = result
+    return [findings[key] for key in sorted(findings)[:maximum]]
+
+
+def _nuclei(action: Action) -> Mapping[str, Any]:
+    if not isinstance(action, ObserveTarget):
+        raise ToolExecutionError("nuclei requires observe_target")
+    target = _normalize_url(action.target)
+    raw_options = action.options or {}
+    options = {
+        "template_category": raw_options.get("template_category", "informational"),
+        "max_findings": int(raw_options.get("max_findings", 20)),
+        "max_requests": int(raw_options.get("max_requests", 20)),
+        "max_concurrency": int(raw_options.get("max_concurrency", 1)),
+        "rate_limit_seconds": float(raw_options.get("rate_limit_seconds", 1.0)),
+    }
+    category = options["template_category"]
+    if category not in _SAFE_NUCLEI_CATEGORIES:
+        raise ToolExecutionError("nuclei template category is not in the safe allowlist")
+    rate = max(1, min(10, int(1 / options["rate_limit_seconds"])))
+    command = [
+        "nuclei", "-u", target, "-silent", "-jsonl", "-tags", category,
+        "-c", str(options["max_concurrency"]), "-rl", str(rate),
+    ]
+    completed = _execute_fixed_command(
+        "nuclei",
+        command,
+        action.timeout_seconds,
+        lambda return_code, timed_out, errors: _nuclei_evidence(target, options, [], return_code, timed_out, errors),
+    )
+    findings = _parse_nuclei_output(completed.stdout or "", target, options["max_findings"])
+    evidence = _nuclei_evidence(target, options, findings, completed.returncode, False, _stderr_lines(completed.stderr or ""))
+    if completed.returncode != 0:
+        raise ToolExecutionError(f"nuclei exited with status {completed.returncode}", evidence=evidence)
+    return evidence
+
+
+def _arjun_evidence(
+    target: str,
+    options: Mapping[str, Any],
+    parameters: list[dict[str, Any]],
+    return_code: int | None,
+    timed_out: bool,
+    errors: list[str],
+) -> dict[str, Any]:
+    return {
+        "target": target,
+        "parameters": parameters,
+        "count": len(parameters),
+        "execution": _execution("arjun", return_code, timed_out, options),
+        "errors": errors,
+    }
+
+
+def _parse_arjun_output(stdout: str, method: str) -> list[dict[str, Any]]:
+    names: set[str] = set()
+    for line in stdout.splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            payload = None
+        candidates: list[Any] = []
+        if isinstance(payload, dict):
+            values = payload.get("parameters") or payload.get("params") or payload.get("parameter")
+            candidates.extend(values if isinstance(values, list) else [values])
+        else:
+            candidates.append(raw)
+        for candidate in candidates:
+            if not isinstance(candidate, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,63}", candidate.strip()):
+                continue
+            names.add(candidate.strip())
+    return [{"name": name, "method": method} for name in sorted(names)]
+
+
+def _arjun(action: Action) -> Mapping[str, Any]:
+    if not isinstance(action, ObserveTarget):
+        raise ToolExecutionError("arjun requires observe_target")
+    target = _normalize_url(action.target)
+    raw_options = action.options or {}
+    options = {
+        "method": raw_options.get("method", "GET"),
+        "threads": int(raw_options.get("threads", 1)),
+        "max_requests": int(raw_options.get("max_requests", 20)),
+        "rate_limit_seconds": float(raw_options.get("rate_limit_seconds", 1.0)),
+    }
+    command = ["arjun", "-u", target, "-m", options["method"], "-t", str(options["threads"]), "--stable"]
+    completed = _execute_fixed_command(
+        "arjun",
+        command,
+        action.timeout_seconds,
+        lambda return_code, timed_out, errors: _arjun_evidence(target, options, [], return_code, timed_out, errors),
+    )
+    parameters = _parse_arjun_output(completed.stdout or "", options["method"])
+    parameters = parameters[:options["max_requests"]]
+    evidence = _arjun_evidence(target, options, parameters, completed.returncode, False, _stderr_lines(completed.stderr or ""))
+    if completed.returncode != 0:
+        raise ToolExecutionError(f"arjun exited with status {completed.returncode}", evidence=evidence)
+    return evidence
+
+
+_SAFE_FFUF_WORDS = ("admin", "api", "health", "login", "robots.txt", "status", "version")
+
+
+def _ffuf_evidence(
+    target: str,
+    options: Mapping[str, Any],
+    discovered_urls: list[str],
+    return_code: int | None,
+    timed_out: bool,
+    errors: list[str],
+) -> dict[str, Any]:
+    return {
+        "target": target,
+        "discovered_urls": discovered_urls,
+        "count": len(discovered_urls),
+        "execution": _execution("ffuf", return_code, timed_out, options),
+        "errors": errors,
+    }
+
+
+def _parse_ffuf_output(stdout: str, target: str, maximum: int) -> list[str]:
+    discovered: set[str] = set()
+    for line in stdout.splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        candidate = payload.get("url")
+        if not isinstance(candidate, str):
+            continue
+        try:
+            normalized = _normalize_url(candidate)
+        except ActionValidationError:
+            continue
+        if _same_authorized_origin(normalized, target):
+            discovered.add(normalized)
+    return sorted(discovered)[:maximum]
+
+
+def _ffuf(action: Action) -> Mapping[str, Any]:
+    if not isinstance(action, ObserveTarget):
+        raise ToolExecutionError("ffuf requires observe_target")
+    target = _normalize_url(action.target)
+    raw_options = action.options or {}
+    options = {
+        "max_requests": int(raw_options.get("max_requests", len(_SAFE_FFUF_WORDS))),
+        "max_concurrency": int(raw_options.get("max_concurrency", 1)),
+        "max_discovered_urls": int(raw_options.get("max_discovered_urls", len(_SAFE_FFUF_WORDS))),
+        "rate_limit_seconds": float(raw_options.get("rate_limit_seconds", 1.0)),
+    }
+    word_profile = _SAFE_FFUF_WORDS[:options["max_requests"]]
+    command = ["ffuf", "-u", target.rstrip("/") + "/FUZZ", "-w", "-", "-json", "-s"]
+    completed = _execute_fixed_command(
+        "ffuf",
+        command,
+        action.timeout_seconds,
+        lambda return_code, timed_out, errors: _ffuf_evidence(target, options, [], return_code, timed_out, errors),
+        input_text="\n".join(word_profile) + "\n",
+    )
+    discovered = _parse_ffuf_output(completed.stdout or "", target, options["max_discovered_urls"])
+    evidence = _ffuf_evidence(target, options, discovered, completed.returncode, False, _stderr_lines(completed.stderr or ""))
+    if completed.returncode != 0:
+        raise ToolExecutionError(f"ffuf exited with status {completed.returncode}", evidence=evidence)
+    return evidence
+
+
+def _dalfox_evidence(
+    target: str,
+    options: Mapping[str, Any],
+    findings: list[dict[str, Any]],
+    return_code: int | None,
+    timed_out: bool,
+    errors: list[str],
+) -> dict[str, Any]:
+    return {
+        "target": target,
+        "findings": findings,
+        "count": len(findings),
+        "execution": _execution("dalfox", return_code, timed_out, options),
+        "errors": errors,
+    }
+
+
+def _parse_dalfox_output(stdout: str, target: str, maximum: int) -> list[dict[str, Any]]:
+    findings: dict[tuple[str, str], dict[str, Any]] = {}
+    for line in stdout.splitlines():
+        raw = line.strip()
+        if not raw:
+            continue
+        try:
+            payload = json.loads(raw)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        candidate = payload.get("url") or payload.get("poc-url") or target
+        if not isinstance(candidate, str):
+            continue
+        try:
+            normalized = _normalize_url(candidate)
+        except ActionValidationError:
+            continue
+        if not _same_authorized_origin(normalized, target):
+            continue
+        parameter = payload.get("param") or payload.get("parameter") or "unknown"
+        if not isinstance(parameter, str):
+            parameter = "unknown"
+        result: dict[str, Any] = {"url": normalized, "parameter": parameter[:128]}
+        for source, destination, limit in (("type", "type", 64), ("severity", "severity", 32), ("evidence", "evidence", 500)):
+            if isinstance(payload.get(source), str) and payload[source].strip():
+                result[destination] = payload[source].strip()[:limit]
+        key = (normalized, result["parameter"])
+        previous = findings.get(key)
+        if previous is None or len(result) > len(previous):
+            findings[key] = result
+    return [findings[key] for key in sorted(findings)[:maximum]]
+
+
+def _dalfox(action: Action) -> Mapping[str, Any]:
+    if not isinstance(action, ObserveTarget):
+        raise ToolExecutionError("dalfox requires observe_target")
+    target = _normalize_url(action.target)
+    raw_options = action.options or {}
+    options = {
+        "max_findings": int(raw_options.get("max_findings", 20)),
+        "max_requests": int(raw_options.get("max_requests", 20)),
+        "max_concurrency": int(raw_options.get("max_concurrency", 1)),
+        "rate_limit_seconds": float(raw_options.get("rate_limit_seconds", 1.0)),
+    }
+    command = ["dalfox", "url", target, "--silence", "--format", "json", "--skip-bav"]
+    completed = _execute_fixed_command(
+        "dalfox",
+        command,
+        action.timeout_seconds,
+        lambda return_code, timed_out, errors: _dalfox_evidence(target, options, [], return_code, timed_out, errors),
+    )
+    findings = _parse_dalfox_output(completed.stdout or "", target, options["max_findings"])
+    evidence = _dalfox_evidence(target, options, findings, completed.returncode, False, _stderr_lines(completed.stderr or ""))
+    if completed.returncode != 0:
+        raise ToolExecutionError(f"dalfox exited with status {completed.returncode}", evidence=evidence)
+    return evidence
+
+
 def _options_field(fields: Mapping[str, SchemaField]) -> SchemaField:
     return SchemaField(
         SchemaValueType.OBJECT,
@@ -866,6 +1302,7 @@ def default_registry() -> ToolRegistry:
         ),
         risk_level=RiskLevel.LOW,
         execution_mode=ExecutionMode.PASSIVE,
+        capability=ToolCapability.PASSIVE,
         concurrency=ConcurrencyPolicy(ConcurrencyMode.SERIAL, 1),
         rate_limit=RateLimitPolicy(minimum_interval_seconds=0.5),
         explicit_approval_required=False,
@@ -896,6 +1333,7 @@ def default_registry() -> ToolRegistry:
         ),
         risk_level=RiskLevel.LOW,
         execution_mode=ExecutionMode.PASSIVE,
+        capability=ToolCapability.PASSIVE,
         concurrency=ConcurrencyPolicy(ConcurrencyMode.SERIAL, 1),
         rate_limit=RateLimitPolicy(minimum_interval_seconds=1.0),
         explicit_approval_required=False,
@@ -929,6 +1367,7 @@ def default_registry() -> ToolRegistry:
         ),
         risk_level=RiskLevel.LOW,
         execution_mode=ExecutionMode.PASSIVE,
+        capability=ToolCapability.HTTP_METADATA,
         concurrency=ConcurrencyPolicy(ConcurrencyMode.SERIAL, 1),
         rate_limit=RateLimitPolicy(minimum_interval_seconds=1.0),
         explicit_approval_required=False,
@@ -966,6 +1405,7 @@ def default_registry() -> ToolRegistry:
         output_schema=_common_output_schema(SchemaValueType.DOMAIN, dns_record_field, "records"),
         risk_level=RiskLevel.LOW,
         execution_mode=ExecutionMode.PASSIVE,
+        capability=ToolCapability.PASSIVE,
         concurrency=ConcurrencyPolicy(ConcurrencyMode.SERIAL, 1),
         rate_limit=RateLimitPolicy(minimum_interval_seconds=0.75),
         explicit_approval_required=False,
@@ -994,6 +1434,7 @@ def default_registry() -> ToolRegistry:
         ),
         risk_level=RiskLevel.LOW,
         execution_mode=ExecutionMode.PASSIVE,
+        capability=ToolCapability.PASSIVE,
         concurrency=ConcurrencyPolicy(ConcurrencyMode.SERIAL, 1),
         rate_limit=RateLimitPolicy(minimum_interval_seconds=0.5),
         explicit_approval_required=False,
@@ -1024,6 +1465,7 @@ def default_registry() -> ToolRegistry:
         ),
         risk_level=RiskLevel.LOW,
         execution_mode=ExecutionMode.PASSIVE,
+        capability=ToolCapability.ACTIVE,
         concurrency=ConcurrencyPolicy(ConcurrencyMode.SERIAL, 1),
         rate_limit=RateLimitPolicy(minimum_interval_seconds=2.0),
         explicit_approval_required=False,
@@ -1051,9 +1493,222 @@ def default_registry() -> ToolRegistry:
         ),
         risk_level=RiskLevel.LOW,
         execution_mode=ExecutionMode.PASSIVE,
+        capability=ToolCapability.PASSIVE,
         concurrency=ConcurrencyPolicy(ConcurrencyMode.SERIAL, 1),
         rate_limit=RateLimitPolicy(minimum_interval_seconds=1.0),
         explicit_approval_required=False,
     ))
+    registry.register(ToolDefinition(
+        name="naabu",
+        category="active_network_recon",
+        description="Perform bounded port discovery against one explicitly authorized HTTP(S) target using a fixed top-port profile.",
+        handler=_naabu,
+        max_timeout_seconds=20.0,
+        input_schema=_observe_schema(
+            SchemaValueType.HTTP_URL,
+            20.0,
+            {
+                "top_ports": SchemaField(SchemaValueType.STRING, required=False, allowed_values=frozenset({"100", "1000"})),
+                "max_requests": SchemaField(SchemaValueType.INTEGER, required=False, minimum=1, maximum=100),
+                "max_concurrency": SchemaField(SchemaValueType.INTEGER, required=False, minimum=1, maximum=4),
+                "rate_limit_seconds": SchemaField(SchemaValueType.NUMBER, required=False, minimum=0.1, maximum=60),
+            },
+        ),
+        output_schema=ToolOutputSchema(
+            fields={
+                "target": SchemaField(SchemaValueType.HTTP_URL),
+                "ports": SchemaField(
+                    SchemaValueType.ARRAY,
+                    item_field=SchemaField(
+                        SchemaValueType.OBJECT,
+                        object_fields={
+                            "host": SchemaField(SchemaValueType.STRING),
+                            "port": SchemaField(SchemaValueType.INTEGER, minimum=1, maximum=65535),
+                            "protocol": SchemaField(SchemaValueType.STRING, required=False),
+                            "state": SchemaField(SchemaValueType.STRING, required=False),
+                        },
+                        allow_extra_object_fields=False,
+                    ),
+                ),
+                "count": SchemaField(SchemaValueType.INTEGER, minimum=0),
+                "execution": SchemaField(SchemaValueType.OBJECT),
+                "errors": SchemaField(SchemaValueType.ARRAY, item_field=SchemaField(SchemaValueType.STRING)),
+            },
+            allow_extra_fields=False,
+        ),
+        risk_level=RiskLevel.MEDIUM,
+        execution_mode=ExecutionMode.ACTIVE,
+        capability=ToolCapability.ACTIVE_NETWORK_RECON,
+        concurrency=ConcurrencyPolicy(ConcurrencyMode.SERIAL, 1),
+        rate_limit=RateLimitPolicy(minimum_interval_seconds=2.0),
+        explicit_approval_required=True,
+    ))
+    registry.register(ToolDefinition(
+        name="nuclei",
+        category="active_security_scan",
+        description="Run a bounded non-destructive Nuclei scan using only safe informational, technology, exposure, or misconfiguration tags.",
+        handler=_nuclei,
+        max_timeout_seconds=30.0,
+        input_schema=_observe_schema(
+            SchemaValueType.HTTP_URL,
+            30.0,
+            {
+                "template_category": SchemaField(
+                    SchemaValueType.STRING,
+                    required=False,
+                    allowed_values=_SAFE_NUCLEI_CATEGORIES,
+                ),
+                "max_findings": SchemaField(SchemaValueType.INTEGER, required=False, minimum=1, maximum=100),
+                "max_requests": SchemaField(SchemaValueType.INTEGER, required=False, minimum=1, maximum=100),
+                "max_concurrency": SchemaField(SchemaValueType.INTEGER, required=False, minimum=1, maximum=4),
+                "rate_limit_seconds": SchemaField(SchemaValueType.NUMBER, required=False, minimum=0.1, maximum=60),
+            },
+        ),
+        output_schema=ToolOutputSchema(
+            fields={
+                "target": SchemaField(SchemaValueType.HTTP_URL),
+                "findings": SchemaField(
+                    SchemaValueType.ARRAY,
+                    item_field=SchemaField(
+                        SchemaValueType.OBJECT,
+                        object_fields={
+                            "template_id": SchemaField(SchemaValueType.STRING),
+                            "matched_at": SchemaField(SchemaValueType.HTTP_URL),
+                            "severity": SchemaField(SchemaValueType.STRING, required=False),
+                            "name": SchemaField(SchemaValueType.STRING, required=False),
+                            "description": SchemaField(SchemaValueType.STRING, required=False),
+                        },
+                        allow_extra_object_fields=False,
+                    ),
+                ),
+                "count": SchemaField(SchemaValueType.INTEGER, minimum=0),
+                "execution": SchemaField(SchemaValueType.OBJECT),
+                "errors": SchemaField(SchemaValueType.ARRAY, item_field=SchemaField(SchemaValueType.STRING)),
+            },
+            allow_extra_fields=False,
+        ),
+        risk_level=RiskLevel.HIGH,
+        execution_mode=ExecutionMode.ACTIVE,
+        capability=ToolCapability.ACTIVE_SECURITY_SCAN,
+        concurrency=ConcurrencyPolicy(ConcurrencyMode.SERIAL, 1),
+        rate_limit=RateLimitPolicy(minimum_interval_seconds=2.0),
+        explicit_approval_required=True,
+    ))
+    registry.register(ToolDefinition(
+        name="arjun",
+        category="active_http_recon",
+        description="Discover a bounded set of HTTP parameters using only fixed GET or POST analysis modes and no user wordlist.",
+        handler=_arjun,
+        max_timeout_seconds=30.0,
+        input_schema=_observe_schema(
+            SchemaValueType.HTTP_URL,
+            30.0,
+            {
+                "method": SchemaField(SchemaValueType.STRING, required=False, allowed_values=frozenset({"GET", "POST"})),
+                "threads": SchemaField(SchemaValueType.INTEGER, required=False, minimum=1, maximum=4),
+                "max_requests": SchemaField(SchemaValueType.INTEGER, required=False, minimum=1, maximum=100),
+                "rate_limit_seconds": SchemaField(SchemaValueType.NUMBER, required=False, minimum=0.1, maximum=60),
+            },
+        ),
+        output_schema=ToolOutputSchema(
+            fields={
+                "target": SchemaField(SchemaValueType.HTTP_URL),
+                "parameters": SchemaField(
+                    SchemaValueType.ARRAY,
+                    item_field=SchemaField(
+                        SchemaValueType.OBJECT,
+                        object_fields={
+                            "name": SchemaField(SchemaValueType.STRING),
+                            "method": SchemaField(SchemaValueType.STRING, allowed_values=frozenset({"GET", "POST"})),
+                        },
+                        allow_extra_object_fields=False,
+                    ),
+                ),
+                "count": SchemaField(SchemaValueType.INTEGER, minimum=0),
+                "execution": SchemaField(SchemaValueType.OBJECT),
+                "errors": SchemaField(SchemaValueType.ARRAY, item_field=SchemaField(SchemaValueType.STRING)),
+            },
+            allow_extra_fields=False,
+        ),
+        risk_level=RiskLevel.MEDIUM,
+        execution_mode=ExecutionMode.ACTIVE,
+        capability=ToolCapability.ACTIVE_HTTP_RECON,
+        concurrency=ConcurrencyPolicy(ConcurrencyMode.SERIAL, 1),
+        rate_limit=RateLimitPolicy(minimum_interval_seconds=2.0),
+        explicit_approval_required=True,
+    ))
+    registry.register(ToolDefinition(
+        name="ffuf",
+        category="active_content_discovery",
+        description="Discover a small built-in set of common paths on one authorized HTTP origin; no custom wordlist or headers are accepted.",
+        handler=_ffuf,
+        max_timeout_seconds=30.0,
+        input_schema=_observe_schema(
+            SchemaValueType.HTTP_URL,
+            30.0,
+            {
+                "max_requests": SchemaField(SchemaValueType.INTEGER, required=False, minimum=1, maximum=100),
+                "max_concurrency": SchemaField(SchemaValueType.INTEGER, required=False, minimum=1, maximum=4),
+                "max_discovered_urls": SchemaField(SchemaValueType.INTEGER, required=False, minimum=1, maximum=100),
+                "rate_limit_seconds": SchemaField(SchemaValueType.NUMBER, required=False, minimum=0.1, maximum=60),
+            },
+        ),
+        output_schema=_common_output_schema(
+            SchemaValueType.HTTP_URL,
+            SchemaField(SchemaValueType.ARRAY, item_field=SchemaField(SchemaValueType.HTTP_URL)),
+            "discovered_urls",
+        ),
+        risk_level=RiskLevel.HIGH,
+        execution_mode=ExecutionMode.ACTIVE,
+        capability=ToolCapability.ACTIVE_CONTENT_DISCOVERY,
+        concurrency=ConcurrencyPolicy(ConcurrencyMode.SERIAL, 1),
+        rate_limit=RateLimitPolicy(minimum_interval_seconds=2.0),
+        explicit_approval_required=True,
+    ))
+    registry.register(ToolDefinition(
+        name="dalfox",
+        category="active_xss_analysis",
+        description="Run bounded non-destructive XSS analysis on one authorized HTTP target without custom payloads or exploitation options.",
+        handler=_dalfox,
+        max_timeout_seconds=30.0,
+        input_schema=_observe_schema(
+            SchemaValueType.HTTP_URL,
+            30.0,
+            {
+                "max_findings": SchemaField(SchemaValueType.INTEGER, required=False, minimum=1, maximum=100),
+                "max_requests": SchemaField(SchemaValueType.INTEGER, required=False, minimum=1, maximum=100),
+                "max_concurrency": SchemaField(SchemaValueType.INTEGER, required=False, minimum=1, maximum=4),
+                "rate_limit_seconds": SchemaField(SchemaValueType.NUMBER, required=False, minimum=0.1, maximum=60),
+            },
+        ),
+        output_schema=ToolOutputSchema(
+            fields={
+                "target": SchemaField(SchemaValueType.HTTP_URL),
+                "findings": SchemaField(
+                    SchemaValueType.ARRAY,
+                    item_field=SchemaField(
+                        SchemaValueType.OBJECT,
+                        object_fields={
+                            "url": SchemaField(SchemaValueType.HTTP_URL),
+                            "parameter": SchemaField(SchemaValueType.STRING),
+                            "type": SchemaField(SchemaValueType.STRING, required=False),
+                            "severity": SchemaField(SchemaValueType.STRING, required=False),
+                            "evidence": SchemaField(SchemaValueType.STRING, required=False),
+                        },
+                        allow_extra_object_fields=False,
+                    ),
+                ),
+                "count": SchemaField(SchemaValueType.INTEGER, minimum=0),
+                "execution": SchemaField(SchemaValueType.OBJECT),
+                "errors": SchemaField(SchemaValueType.ARRAY, item_field=SchemaField(SchemaValueType.STRING)),
+            },
+            allow_extra_fields=False,
+        ),
+        risk_level=RiskLevel.HIGH,
+        execution_mode=ExecutionMode.ACTIVE,
+        capability=ToolCapability.ACTIVE_XSS_ANALYSIS,
+        concurrency=ConcurrencyPolicy(ConcurrencyMode.SERIAL, 1),
+        rate_limit=RateLimitPolicy(minimum_interval_seconds=2.0),
+        explicit_approval_required=True,
+    ))
     return registry
-

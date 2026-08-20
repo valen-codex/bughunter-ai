@@ -135,4 +135,3 @@ def test_dig_audit_evidence(monkeypatch, tmp_path) -> None:
         "record_type": "A",
         "target": "example.com",
     }
-

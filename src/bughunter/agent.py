@@ -11,8 +11,9 @@ from .audit import AuditLogger
 from .errors import BugHunterError
 from .executor import SafeExecutor, ToolExecutionResult
 from .llm import LLMProvider
+from .policy import ActiveScanPolicy
 from .scope import ScopeValidator
-from .tools import ToolRegistry
+from .tools import ToolCapability, ToolRegistry
 
 
 @dataclass(frozen=True)
@@ -25,12 +26,21 @@ class AgentResult:
 
 
 class Agent:
-    def __init__(self, provider: LLMProvider, scope: ScopeValidator, registry: ToolRegistry, executor: SafeExecutor, audit: AuditLogger) -> None:
+    def __init__(
+        self,
+        provider: LLMProvider,
+        scope: ScopeValidator,
+        registry: ToolRegistry,
+        executor: SafeExecutor,
+        audit: AuditLogger,
+        active_policy: ActiveScanPolicy | None = None,
+    ) -> None:
         self.provider = provider
         self.scope = scope
         self.registry = registry
         self.executor = executor
         self.audit = audit
+        self.active_policy = active_policy
 
     def run(self, target: str) -> AgentResult:
         canonical = self.scope.validate_run_target(target)
@@ -50,7 +60,14 @@ class Agent:
                 tool_definition = None
                 if isinstance(action, ObserveTarget):
                     tool_definition = self.registry.validate_action(action)
-                self.scope.validate_action(action, tool_definition)
+                if (
+                    self.active_policy is not None
+                    and tool_definition is not None
+                    and (tool_definition.capability.is_active or tool_definition.execution_mode.value == "active")
+                ):
+                    self.active_policy.validate_action(action, tool_definition, self.scope)
+                else:
+                    self.scope.validate_action(action, tool_definition)
                 self.audit.log(
                     run_id,
                     "action_accepted",
@@ -58,7 +75,11 @@ class Agent:
                     action=action_to_dict(action),
                 )
             except BugHunterError as exc:
-                self.audit.log(run_id, "action_rejected", action_number=action_number, error=str(exc))
+                details = {"error": str(exc)}
+                evidence = getattr(exc, "evidence", None)
+                if evidence:
+                    details["evidence"] = evidence
+                self.audit.log(run_id, "action_rejected", action_number=action_number, **details)
                 return AgentResult(run_id, canonical, "blocked", str(exc), action_number)
             except Exception as exc:
                 self.audit.log(run_id, "agent_error", action_number=action_number, error=str(exc))
@@ -118,4 +139,3 @@ class Agent:
 
 def _result_to_dict(result: ToolExecutionResult) -> dict[str, Any]:
     return {"success": result.success, "output": result.output, "error": result.error, "elapsed_ms": result.elapsed_ms}
-

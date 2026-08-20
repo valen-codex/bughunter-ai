@@ -125,4 +125,3 @@ def test_katana_nonzero_exit_and_audit_evidence(monkeypatch, tmp_path) -> None:
     assert result.status == "finished"
     assert records[4]["event"] == "tool_finished"
     assert records[4]["evidence"]["discovered_urls"] == ["https://example.com/a"]
-

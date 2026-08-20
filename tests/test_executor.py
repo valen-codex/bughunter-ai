@@ -97,7 +97,20 @@ def test_dry_run_validates_without_invoking_tool(monkeypatch) -> None:
 
 def test_registry_rejects_curl_and_exposes_only_registered_tools() -> None:
     registry = default_registry()
-    assert registry.names() == {"target_metadata", "subfinder", "httpx", "dnsx", "dig", "katana", "gau"}
+    assert registry.names() == {
+        "target_metadata",
+        "subfinder",
+        "httpx",
+        "dnsx",
+        "dig",
+        "katana",
+        "gau",
+        "naabu",
+        "nuclei",
+        "arjun",
+        "ffuf",
+        "dalfox",
+    }
     with pytest.raises(ToolExecutionError):
         registry.get("curl")
 
@@ -142,4 +155,3 @@ def test_target_metadata_reaches_registered_executor(monkeypatch) -> None:
     assert result.success is True
     assert result.output["status"] == 200
     assert calls == [("http://127.0.0.1:8000", "HEAD", 1)]
-

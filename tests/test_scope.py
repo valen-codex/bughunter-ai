@@ -58,4 +58,3 @@ def test_scope_rejects_tool_above_risk_policy() -> None:
             ObserveTarget("https://example.com", tool="high_risk_fixture"),
             registry.get("high_risk_fixture"),
         )
-

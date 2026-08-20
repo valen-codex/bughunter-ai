@@ -225,7 +225,45 @@ class ScopeValidator:
                 for url in sanitized["discovered_urls"]
                 if isinstance(url, str) and self._same_origin_result(url, approved_origin)
             ]
-        for result_key in ("discovered_domains", "records", "discovered_urls", "results", "answers"):
+        elif action.tool in {"ffuf"} and isinstance(sanitized.get("discovered_urls"), list):
+            approved_origin = normalize_target(action.target)
+            sanitized["discovered_urls"] = [
+                url
+                for url in sanitized["discovered_urls"]
+                if isinstance(url, str) and self._same_origin_result(url, approved_origin)
+            ]
+        elif action.tool in {"nuclei", "dalfox"}:
+            approved_origin = normalize_target(action.target)
+            result_key = "findings"
+            if isinstance(sanitized.get(result_key), list):
+                filtered = []
+                for finding in sanitized[result_key]:
+                    if not isinstance(finding, Mapping):
+                        continue
+                    url_key = "matched_at" if action.tool == "nuclei" else "url"
+                    url = finding.get(url_key)
+                    if isinstance(url, str) and self._same_origin_result(url, approved_origin):
+                        filtered.append(finding)
+                sanitized[result_key] = filtered
+        elif action.tool == "naabu" and isinstance(sanitized.get("ports"), list):
+            target_host = (urlsplit(normalize_target(action.target)).hostname or "").rstrip(".").lower()
+            sanitized["ports"] = [
+                port
+                for port in sanitized["ports"]
+                if isinstance(port, Mapping)
+                and isinstance(port.get("host"), str)
+                and port["host"].rstrip(".").lower() == target_host
+            ]
+        for result_key in (
+            "discovered_domains",
+            "records",
+            "discovered_urls",
+            "results",
+            "answers",
+            "ports",
+            "findings",
+            "parameters",
+        ):
             if result_key in sanitized and isinstance(sanitized[result_key], list):
                 sanitized["count"] = len(sanitized[result_key])
                 break
@@ -270,4 +308,3 @@ def load_scope(path: Path) -> ScopePolicy:
     except json.JSONDecodeError as exc:
         raise ConfigurationError(f"scope file is not valid JSON: {path}") from exc
     return ScopePolicy.from_mapping(data)
-

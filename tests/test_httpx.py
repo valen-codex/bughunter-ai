@@ -162,4 +162,3 @@ def test_httpx_audit_and_evidence_generation(monkeypatch, tmp_path) -> None:
         "tool_result", "action_proposed", "action_accepted", "run_finished",
     ]
     assert records[4]["evidence"]["count"] == 1
-

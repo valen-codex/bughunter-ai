@@ -199,4 +199,3 @@ def test_subfinder_audits_execution_and_evidence(monkeypatch, tmp_path) -> None:
     ]
     assert finished["evidence"]["discovered_domains"] == ["api.example.com"]
     assert finished["evidence"]["count"] == 1
-

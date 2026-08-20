@@ -10,7 +10,8 @@ from typing import Any
 
 from .actions import Action, ObserveTarget
 from .errors import ToolExecutionError
-from .tools import ToolRegistry
+from .policy import ActiveScanPolicy
+from .tools import ToolCapability, ToolRegistry
 
 
 class RateLimitExceeded(ToolExecutionError):
@@ -49,12 +50,16 @@ class SafeExecutor:
         max_concurrency: int = 2,
         rate_limiter: RateLimiter | None = None,
         dry_run: bool = False,
+        active_policy: ActiveScanPolicy | None = None,
+        scope_validator: Any | None = None,
     ) -> None:
         if max_concurrency < 1:
             raise ValueError("max_concurrency must be positive")
         self.registry = registry
         self.rate_limiter = rate_limiter
         self.dry_run = dry_run
+        self.active_policy = active_policy
+        self.scope_validator = scope_validator
         self._pool = ThreadPoolExecutor(max_workers=max_concurrency, thread_name_prefix="bughunter-tool")
         self._slots = threading.BoundedSemaphore(max_concurrency)
         self._metadata_lock = threading.Lock()
@@ -65,6 +70,11 @@ class SafeExecutor:
         if not isinstance(action, ObserveTarget):
             raise ToolExecutionError("only observe_target actions can be executed")
         tool = self.registry.validate_action(action)
+        if (
+            self.active_policy is not None
+            and (tool.capability.is_active or tool.execution_mode.value == "active")
+        ):
+            self.active_policy.validate_action(action, tool, self.scope_validator)
         if self.dry_run:
             return ToolExecutionResult(
                 True,
@@ -137,4 +147,3 @@ def _elapsed_ms(started: float) -> int:
 
 def _remaining_seconds(deadline: float) -> float:
     return max(0.0, deadline - time.monotonic())
-

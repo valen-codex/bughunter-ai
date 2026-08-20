@@ -44,7 +44,16 @@ class ActionName(str, Enum):
 
 
 _DOMAIN_TOOLS = frozenset({"subfinder", "dnsx", "dig", "gau"})
-_URL_TOOLS = frozenset({"target_metadata", "httpx", "katana"})
+_URL_TOOLS = frozenset({
+    "target_metadata",
+    "httpx",
+    "katana",
+    "naabu",
+    "nuclei",
+    "arjun",
+    "ffuf",
+    "dalfox",
+})
 
 
 @dataclass(frozen=True)
@@ -216,6 +225,30 @@ def parse_action(data: Any, registered_tools: Collection[str]) -> LLMAction:
             _strict_keys(options, {"subs"})
             if "subs" in options and not isinstance(options["subs"], bool):
                 raise ActionValidationError("observe_target.args.options.subs must be boolean")
+        elif tool == "naabu":
+            _strict_keys(options, {"top_ports", "max_requests", "max_concurrency", "rate_limit_seconds"})
+            if options.get("top_ports", "100") not in {"100", "1000"}:
+                raise ActionValidationError("observe_target.args.options.top_ports is unsupported")
+            _validate_active_budget_options(options)
+        elif tool == "nuclei":
+            _strict_keys(options, {"template_category", "max_findings", "max_requests", "max_concurrency", "rate_limit_seconds"})
+            if options.get("template_category", "informational") not in {
+                "exposure", "misconfiguration", "informational", "technology",
+            }:
+                raise ActionValidationError("observe_target.args.options.template_category is unsupported")
+            _validate_active_budget_options(options, allow_max_findings=True)
+        elif tool == "arjun":
+            _strict_keys(options, {"method", "threads", "max_requests", "rate_limit_seconds"})
+            if options.get("method", "GET") not in {"GET", "POST"}:
+                raise ActionValidationError("observe_target.args.options.method is unsupported")
+            _validate_integer_option(options, "threads", 1, 4)
+            _validate_active_budget_options(options, allow_max_concurrency=False)
+        elif tool == "ffuf":
+            _strict_keys(options, {"max_requests", "max_concurrency", "max_discovered_urls", "rate_limit_seconds"})
+            _validate_active_budget_options(options, allow_discovered_urls=True)
+        elif tool == "dalfox":
+            _strict_keys(options, {"max_findings", "max_requests", "max_concurrency", "rate_limit_seconds"})
+            _validate_active_budget_options(options, allow_max_findings=True)
         else:
             if options:
                 raise ActionValidationError(f"tool does not accept options: {tool}")
@@ -243,3 +276,34 @@ def parse_action(data: Any, registered_tools: Collection[str]) -> LLMAction:
 
 parse_llm_action = parse_action
 
+
+def _validate_integer_option(options: dict[str, Any], name: str, minimum: int, maximum: int) -> None:
+    if name not in options:
+        return
+    value = options[name]
+    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
+        raise ActionValidationError(
+            f"observe_target.args.options.{name} must be an integer from {minimum} to {maximum}"
+        )
+
+
+def _validate_active_budget_options(
+    options: dict[str, Any],
+    *,
+    allow_max_findings: bool = False,
+    allow_max_concurrency: bool = True,
+    allow_discovered_urls: bool = False,
+) -> None:
+    _validate_integer_option(options, "max_requests", 1, 100)
+    if allow_max_concurrency:
+        _validate_integer_option(options, "max_concurrency", 1, 4)
+    if allow_max_findings:
+        _validate_integer_option(options, "max_findings", 1, 100)
+    if allow_discovered_urls:
+        _validate_integer_option(options, "max_discovered_urls", 1, 100)
+    if "rate_limit_seconds" in options:
+        value = options["rate_limit_seconds"]
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0.1 <= float(value) <= 60:
+            raise ActionValidationError(
+                "observe_target.args.options.rate_limit_seconds must be between 0.1 and 60"
+            )

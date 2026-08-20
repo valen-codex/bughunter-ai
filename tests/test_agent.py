@@ -160,4 +160,3 @@ def test_llm_retry_does_not_duplicate_tool_execution(monkeypatch, tmp_path) -> N
     assert events.count("llm_retry") == 1
     assert events.count("tool_started") == 1
     assert events.count("tool_finished") == 1
-
